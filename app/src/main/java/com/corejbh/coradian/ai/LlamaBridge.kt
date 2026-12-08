@@ -58,7 +58,27 @@ object LlamaBridge {
 
     fun countTokens(handle: Long, text: String): Int = if (handle == 0L) -1 else nativeCountTokens(handle, text)
 
+    /**
+     * The engine's own words for the last failed load: `unknown model
+     * architecture: 'qwen35'`, `invalid magic`, `failed to allocate ...`. Empty
+     * when the engine never complained.
+     */
+    fun lastError(): String = if (available()) nativeLastError() else ""
+
+    /**
+     * Reads a GGUF's declared architecture (`qwen35`, `llama`, ...) without
+     * loading the weights, or one of the markers below when the file is not a
+     * usable GGUF.
+     */
+    fun inspect(path: String): String = if (available()) nativeInspectModel(path) else "ENGINE_MISSING"
+
+    const val FILE_MISSING: String = "FILE_MISSING"
+    const val FILE_EMPTY: String = "FILE_EMPTY"
+    const val NOT_GGUF: String = "NOT_GGUF"
+
     private external fun nativeLoad(path: String, contextSize: Int, threads: Int, batch: Int): Long
+    private external fun nativeLastError(): String
+    private external fun nativeInspectModel(path: String): String
     private external fun nativeFree(handle: Long)
     private external fun nativeCancel(handle: Long)
     private external fun nativeContextSize(handle: Long): Int
@@ -104,7 +124,7 @@ object NativeLoader {
         }
     }
 
-    const val COARDIAN_ABI = 2
+    const val COARDIAN_ABI = 3
 
     private fun load(name: String): Boolean = try {
         System.loadLibrary(name)

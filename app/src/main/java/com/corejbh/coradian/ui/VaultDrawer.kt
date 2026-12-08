@@ -27,8 +27,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.DropdownMenu
@@ -36,6 +37,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,6 +45,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -55,6 +61,7 @@ import com.corejbh.coradian.ui.theme.Ink
 import com.corejbh.coradian.ui.theme.LabelStyle
 import com.corejbh.coradian.ui.theme.MetaStyle
 import com.corejbh.coradian.ui.theme.Mono
+import kotlin.math.roundToInt
 
 /**
  * The vault sidebar: a folder tree, a search box, and the four things you can do
@@ -77,11 +84,12 @@ fun VaultDrawer(
     onRename: (String, Boolean) -> Unit,
     onMove: (String, Boolean) -> Unit,
     onDelete: (String, Boolean) -> Unit,
-    onOpenGraph: () -> Unit,
     onOpenSettings: () -> Unit,
     onToggleAi: () -> Unit,
     onImport: () -> Unit,
-    onExport: () -> Unit
+    onExport: () -> Unit,
+    onReorderNotes: (String, List<String>) -> Unit = { _, _ -> },
+    onReorderFolders: (String, List<String>) -> Unit = { _, _ -> }
 ) {
     val strings = state.strings
     val expanded = remember { mutableStateMapOf<String, Boolean>() }
@@ -152,7 +160,14 @@ fun VaultDrawer(
 
                 SearchRow(query, strings.searchNotes) { query = it }
 
-                val rows = remember(state.notes, state.folders, expanded.toMap(), query) {
+                val rows = remember(
+                    state.notes,
+                    state.folders,
+                    expanded.toMap(),
+                    query,
+                    state.noteOrder,
+                    state.folderOrder
+                ) {
                     val notes = if (query.isBlank()) state.notes else state.notes.filter { note ->
                         val haystack = (note.title + "\n" + note.path + "\n" + note.content).lowercase()
                         query.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
@@ -164,7 +179,62 @@ fun VaultDrawer(
                         }
                         filtered.ifEmpty { state.folders }
                     }
-                    VaultTree.rows(notes, folders, expanded.filterValues { it }.keys)
+                    VaultTree.rows(
+                        notes,
+                        folders,
+                        expanded.filterValues { it }.keys,
+                        state.noteOrder,
+                        state.folderOrder
+                    )
+                }
+
+                val rowHeight = with(LocalDensity.current) { 40.dp.toPx() }
+                var dragging by remember { mutableStateOf<String?>(null) }
+                var dragOffset by remember { mutableFloatStateOf(0f) }
+
+                // Rows that can be dragged past each other: folders sharing a
+                // parent, or notes sharing a folder. An expanded folder puts its
+                // children between two siblings, so a drag is resolved by
+                // walking the rows it crossed and remembering the last sibling
+                // it passed — not by dividing the offset by the row height.
+                fun familyOf(row: SidebarRow): List<SidebarRow> =
+                    if (row.isFolder) {
+                        val parent = row.path.substringBeforeLast('/', "")
+                        rows.filter { it.isFolder && it.path.substringBeforeLast('/', "") == parent }
+                    } else {
+                        val folder = row.note?.folder ?: return emptyList()
+                        rows.filter { !it.isFolder && it.note?.folder == folder }
+                    }
+
+                fun finishDrag(row: SidebarRow) {
+                    val family = familyOf(row)
+                    val start = family.indexOfFirst { it.path == row.path }
+                    val delta = (dragOffset / rowHeight).roundToInt()
+                    dragging = null
+                    dragOffset = 0f
+                    if (start < 0 || delta == 0) return
+
+                    val startVisible = rows.indexOfFirst { it.path == row.path }
+                    if (startVisible < 0) return
+                    val step = if (delta > 0) 1 else -1
+                    var cursor = startVisible
+                    var landed = start
+                    val end = (startVisible + delta).coerceIn(0, rows.lastIndex)
+                    while (cursor != end) {
+                        cursor += step
+                        val candidate = rows[cursor]
+                        val index = family.indexOfFirst { it.path == candidate.path }
+                        if (index >= 0) landed = index
+                    }
+                    if (landed == start) return
+
+                    val names = family.map { it.name }
+                    val newOrder = NoteOrdering.move(names, start, landed)
+                    if (row.isFolder) {
+                        onReorderFolders(row.path.substringBeforeLast('/', ""), newOrder)
+                    } else {
+                        onReorderNotes(row.note?.folder ?: "", newOrder)
+                    }
                 }
 
                 LazyColumn(
@@ -181,10 +251,53 @@ fun VaultDrawer(
                             )
                         }
                     }
-                    items(rows, key = { (if (it.isFolder) "f:" else "n:") + it.path }) { row ->
+                    itemsIndexed(rows, key = { _, row -> (if (row.isFolder) "f:" else "n:") + row.path }) { _, row ->
+                        val isDragging = dragging == row.path
                         DrawerRow(
                             row = row,
                             strings = strings,
+                            modifier = if (isDragging) {
+                                Modifier
+                                    .zIndex(1f)
+                                    .graphicsLayer { translationY = dragOffset }
+                            } else {
+                                Modifier
+                            },
+                            dragHandle = if (query.isBlank()) {
+                                {
+                                    Box(
+                                        Modifier
+                                            .size(24.dp)
+                                            .pointerInput(row.path) {
+                                                detectDragGestures(
+                                                    onDragStart = {
+                                                        dragging = row.path
+                                                        dragOffset = 0f
+                                                    },
+                                                    onDrag = { change, amount ->
+                                                        change.consume()
+                                                        dragOffset += amount.y
+                                                    },
+                                                    onDragEnd = { finishDrag(row) },
+                                                    onDragCancel = {
+                                                        dragging = null
+                                                        dragOffset = 0f
+                                                    }
+                                                )
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        GlyphIcon(
+                                            Glyph.GRIP,
+                                            "Reorder ${row.name}",
+                                            tint = if (isDragging) Ink.Cyan else Ink.Dim,
+                                            strokeWidth = 1.4f
+                                        )
+                                    }
+                                }
+                            } else {
+                                null
+                            },
                             onToggleFolder = {
                                 expanded[row.path] = !(expanded[row.path] ?: false)
                             },
@@ -208,7 +321,6 @@ fun VaultDrawer(
                 ) {
                     GlyphIcon(Glyph.NOTE_NEW, strings.newNote, tint = Ink.Muted) { onCreateNote(null) }
                     GlyphIcon(Glyph.FOLDER_NEW, strings.newFolder, tint = Ink.Muted) { onCreateFolder("") }
-                    GlyphIcon(Glyph.GRAPH, strings.graph, tint = Ink.Muted, onClick = onOpenGraph)
                     GlyphIcon(Glyph.IMPORT, strings.importVault, tint = Ink.Muted, onClick = onImport)
                     GlyphIcon(Glyph.EXPORT, strings.exportVault, tint = Ink.Muted, onClick = onExport)
                     GlyphIcon(Glyph.GEAR, strings.settings, tint = Ink.Muted, onClick = onOpenSettings)
@@ -284,6 +396,8 @@ private fun SearchRow(query: String, hint: String, onChange: (String) -> Unit) {
 private fun DrawerRow(
     row: SidebarRow,
     strings: Strings,
+    modifier: Modifier = Modifier,
+    dragHandle: (@Composable () -> Unit)? = null,
     onToggleFolder: () -> Unit,
     onOpenNote: () -> Unit,
     onCreateNote: () -> Unit,
@@ -293,7 +407,7 @@ private fun DrawerRow(
     onDelete: () -> Unit
 ) {
     var menuOpen by remember { mutableStateOf(false) }
-    Box {
+    Box(modifier) {
         Row(
             Modifier
                 .fillMaxWidth()
@@ -333,8 +447,13 @@ private fun DrawerRow(
                 ),
                 color = if (row.isFolder) Ink.Muted else Ink.Cyan,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
+            if (dragHandle != null) {
+                Spacer(Modifier.width(4.dp))
+                dragHandle()
+            }
         }
         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
             MenuAction(strings.newNote) { menuOpen = false; onCreateNote() }

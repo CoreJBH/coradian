@@ -30,7 +30,7 @@ import com.corejbh.coradian.ui.theme.Ink
 enum class Glyph {
     SIDEBAR, DOTS, SEARCH, PLUS, FOLDER, FILE, GRAPH, GEAR, CLIP, SEND,
     CHEVRON_RIGHT, CHEVRON_DOWN, BACK, TRASH, PENCIL, DOWNLOAD, WEB, MIC,
-    NOTE_NEW, FOLDER_NEW, CLOSE, CHECK, SHARE, IMPORT, EXPORT, REFRESH, STAR, MOVE
+    NOTE_NEW, FOLDER_NEW, CLOSE, CHECK, SHARE, IMPORT, EXPORT, REFRESH, STAR, MOVE, GRIP
 }
 
 @Composable
@@ -287,6 +287,13 @@ private fun DrawScope.drawGlyph(glyph: Glyph, color: Color, w: Float) {
                 close()
             }
             drawPath(path, color, style = Stroke(width = w))
+        }
+        Glyph.GRIP -> {
+            // Two columns of three dots: the drawer's drag handle.
+            listOf(7f, 12f, 17f).forEach { y ->
+                drawCircle(color, radius = 1.3f * s, center = px(9f, y))
+                drawCircle(color, radius = 1.3f * s, center = px(15f, y))
+            }
         }
         Glyph.MOVE -> {
             line(12f, 3.5f, 12f, 20.5f)

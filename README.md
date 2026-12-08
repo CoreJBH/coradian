@@ -9,11 +9,11 @@ Your notes are <code>.md</code> files you can open with any editor. The model th
 is loaded from a file you choose, runs on the phone's CPU, and never sends a note anywhere.</p>
 
 <p align="center">
-  <img alt="Release v1.1.0" src="https://img.shields.io/badge/release-v1.1.0-00D8EB?style=flat-square">
+  <img alt="Release v1.1.0" src="https://img.shields.io/badge/release-v1.1.1-00D8EB?style=flat-square">
   <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3ddc84?style=flat-square">
   <img alt="arm64-v8a" src="https://img.shields.io/badge/ABI-arm64--v8a-00D8EB?style=flat-square">
   <img alt="Kotlin 2.0.21" src="https://img.shields.io/badge/Kotlin-2.0.21-7f52ff?style=flat-square">
-  <img alt="llama.cpp" src="https://img.shields.io/badge/llama.cpp-b6300-00D8EB?style=flat-square">
+  <img alt="llama.cpp" src="https://img.shields.io/badge/llama.cpp-v1.1.1-00D8EB?style=flat-square">
   <img alt="whisper.cpp" src="https://img.shields.io/badge/whisper.cpp-v1.7.6-00D8EB?style=flat-square">
   <img alt="MIT License" src="https://img.shields.io/badge/license-MIT-00D8EB?style=flat-square">
 </p>
@@ -29,7 +29,7 @@ coradian://home
               무엇을 도와드릴까요?
 
   ┌────────────────────────────────────────┐
-  │ Ask, or search your notes  ●Web  ⧉  ↑  │
+  │ Ask, or search your notes    ⧉  ◌  ↑  │
   └────────────────────────────────────────┘
 ```
 
@@ -40,10 +40,11 @@ A vault of plain Markdown files, plus a local agent that can read them.
 * **The vault is a folder.** Notes are `.md` files in the app's private storage, in
   folders you create. `[[WikiLink]]` links notes, `#tag` files them, and a drawer shows
   the folder tree. Renaming a note rewrites the links that point at it.
-* **The graph is the vault.** Nodes are notes, edges are links, drawn on one black
-  canvas with pan, pinch-zoom and tap-to-open.
-* **The agent is local.** `llama.cpp` runs a GGUF model you download or import, on the
-  phone's CPU. Nothing is loaded until you ask the first question, and `AI OFF` frees it
+* **The links are the vault.** `[[WikiLink]]` resolves a note by title or file name,
+  renaming rewrites the links that point at it, and a note shows its backlink count.
+  A drawer lists the tree in the order you dragged it into.
+* **The agent is local.** `llama.cpp` (v1.1.1 — `qwen35`, `qwen3next`, `qwen2`) runs a
+  GGUF model you download or import, on the phone's CPU. Nothing is loaded until you ask the first question, and `AI OFF` frees it
   again — 0 MB of model memory while you are only reading notes.
 * **Five tools, no more.** `search_notes`, `read_note`, `create_note`, `append_note`,
   `web_search`. The first four touch only the vault; the fifth sends a search string to

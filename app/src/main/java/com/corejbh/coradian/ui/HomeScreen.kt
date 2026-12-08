@@ -28,8 +28,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,6 +52,7 @@ import com.corejbh.coradian.ui.theme.Ink
 import com.corejbh.coradian.ui.theme.LabelStyle
 import com.corejbh.coradian.ui.theme.MetaStyle
 import com.corejbh.coradian.ui.theme.Mono
+import kotlinx.coroutines.delay
 
 /**
  * The home screen: an empty black field with the hypercube in the middle, a slim
@@ -66,16 +69,16 @@ fun HomeScreen(
     onOpenDrawer: () -> Unit,
     onNewNote: () -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenGraph: () -> Unit,
     onOpenNote: (Note) -> Unit,
     onSend: (String) -> Unit,
     onAttach: () -> Unit,
     onVoice: () -> Unit,
-    onToggleWeb: () -> Unit,
     onStop: () -> Unit,
     onNewChat: () -> Unit,
     onImport: () -> Unit,
     onExport: () -> Unit,
+    typeWelcome: Boolean = false,
+    onWelcomeTyped: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val strings = state.strings
@@ -87,12 +90,13 @@ fun HomeScreen(
         HomeTopBar(
             onOpenDrawer = onOpenDrawer,
             onNewNote = onNewNote,
-            onMenu = { menuOpen = true }
+            onMenu = { menuOpen = true },
+            onRefreshChat = if (state.chat.isNotEmpty()) onNewChat else null,
+            refreshLabel = strings.refresh
         )
         Box {
             DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                 MenuItem(strings.newChat) { menuOpen = false; onNewChat() }
-                MenuItem(strings.graph) { menuOpen = false; onOpenGraph() }
                 MenuItem(strings.importVault) { menuOpen = false; onImport() }
                 MenuItem(strings.exportVault) { menuOpen = false; onExport() }
                 MenuItem(strings.settings) { menuOpen = false; onOpenSettings() }
@@ -103,7 +107,7 @@ fun HomeScreen(
             if (!state.aiEnabled) {
                 NotesView(state = state, onOpenNote = onOpenNote, onNewNote = onNewNote)
             } else if (state.chat.isEmpty()) {
-                Hero(state)
+                Hero(state, typeWelcome = typeWelcome, onWelcomeTyped = onWelcomeTyped)
             } else {
                 ChatList(state = state)
             }
@@ -122,7 +126,6 @@ fun HomeScreen(
                 },
                 onAttach = onAttach,
                 onVoice = onVoice,
-                onToggleWeb = onToggleWeb,
                 onStop = onStop,
                 focusRequester = focus
             )
@@ -141,7 +144,13 @@ private fun MenuItem(label: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun HomeTopBar(onOpenDrawer: () -> Unit, onNewNote: () -> Unit, onMenu: () -> Unit) {
+private fun HomeTopBar(
+    onOpenDrawer: () -> Unit,
+    onNewNote: () -> Unit,
+    onMenu: () -> Unit,
+    onRefreshChat: (() -> Unit)? = null,
+    refreshLabel: String = ""
+) {
     Row(
         Modifier
             .fillMaxWidth()
@@ -151,6 +160,12 @@ private fun HomeTopBar(onOpenDrawer: () -> Unit, onNewNote: () -> Unit, onMenu: 
     ) {
         GlyphIcon(Glyph.SIDEBAR, "Open vault", tint = Ink.Cyan, onClick = onOpenDrawer)
         Spacer(Modifier.weight(1f))
+        // A conversation can be wiped from here as well as from the menu: one
+        // tap back to the blank mark and the welcome line.
+        if (onRefreshChat != null) {
+            GlyphIcon(Glyph.REFRESH, refreshLabel, tint = Ink.Muted, onClick = onRefreshChat)
+            Spacer(Modifier.width(18.dp))
+        }
         GlyphIcon(Glyph.PLUS, "New note", tint = Ink.Muted, onClick = onNewNote)
         Spacer(Modifier.width(20.dp))
         GlyphIcon(Glyph.DOTS, "Menu", tint = Ink.Muted, onClick = onMenu)
@@ -158,24 +173,38 @@ private fun HomeTopBar(onOpenDrawer: () -> Unit, onNewNote: () -> Unit, onMenu: 
     }
 }
 
-/** The cube, its glow, and one line of welcome text. */
+/** The cube, its glow, and one line of welcome text that types itself in. */
 @Composable
-private fun Hero(state: CoradianUiState) {
+private fun Hero(
+    state: CoradianUiState,
+    typeWelcome: Boolean,
+    onWelcomeTyped: () -> Unit
+) {
     val working = state.status != AiStatus.IDLE
     Column(
         Modifier.fillMaxSize(),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Box(Modifier.size(168.dp), contentAlignment = Alignment.Center) {
-            Tesseract(Modifier.fillMaxSize(), spinning = working)
+        Box(Modifier.size(176.dp), contentAlignment = Alignment.Center) {
+            Tesseract(Modifier.fillMaxSize(), working = working)
         }
         Spacer(Modifier.height(30.dp))
-        Text(
-            if (working) state.strings.loadingModel else state.strings.welcome,
-            style = TextStyle(fontFamily = Mono, fontSize = 15.sp, letterSpacing = 0.3.sp),
-            color = Ink.Cyan
-        )
+        if (working) {
+            Text(
+                state.strings.loadingModel,
+                style = TextStyle(fontFamily = Mono, fontSize = 15.sp, letterSpacing = 0.3.sp),
+                color = Ink.Cyan
+            )
+        } else {
+            Typewriter(
+                text = state.strings.welcome,
+                type = typeWelcome,
+                style = TextStyle(fontFamily = Mono, fontSize = 15.sp, letterSpacing = 0.3.sp),
+                color = Ink.Cyan,
+                onFinished = onWelcomeTyped
+            )
+        }
         Spacer(Modifier.height(12.dp))
         Text(
             when (state.status) {
@@ -191,6 +220,39 @@ private fun Hero(state: CoradianUiState) {
         Spacer(Modifier.height(18.dp))
         Spacer(Modifier.height(1.dp))
     }
+}
+
+/**
+ * Types [text] one character at a time, fast enough to read as the screen
+ * wiring itself up rather than an animation the user waits for — 28 ms a
+ * character puts the whole welcome line on screen in about a quarter of a
+ * second, just as the splash fades away.
+ *
+ * [type] is false once the line has been shown in this process, so coming back
+ * from Settings or the drawer does not retype it.
+ */
+@Composable
+private fun Typewriter(
+    text: String,
+    type: Boolean,
+    style: TextStyle,
+    color: Color,
+    charMillis: Long = 28,
+    startDelay: Long = 700,
+    onFinished: () -> Unit = {}
+) {
+    var shown by remember(text, type) { mutableIntStateOf(if (type) 0 else text.length) }
+    val finished = rememberUpdatedState(onFinished)
+    LaunchedEffect(text, type) {
+        if (!type) return@LaunchedEffect
+        if (startDelay > 0) delay(startDelay)
+        while (shown < text.length) {
+            delay(charMillis)
+            shown += 1
+        }
+        finished.value()
+    }
+    Text(text.substring(0, shown.coerceAtMost(text.length)), style = style, color = color)
 }
 
 @Composable
@@ -309,7 +371,7 @@ private fun ThreeDots() {
     }
 }
 
-/** The floating pill: message, Web switch, attach, send (or stop while busy). */
+/** The floating pill: message, attach, mic, send (or stop while busy). */
 @Composable
 private fun InputPill(
     state: CoradianUiState,
@@ -318,7 +380,6 @@ private fun InputPill(
     onSend: () -> Unit,
     onAttach: () -> Unit,
     onVoice: () -> Unit,
-    onToggleWeb: () -> Unit,
     onStop: () -> Unit,
     focusRequester: FocusRequester
 ) {
@@ -357,8 +418,6 @@ private fun InputPill(
             }
         )
 
-        WebToggle(state.webEnabled, strings.webOn, strings.webOff, onToggleWeb)
-        Spacer(Modifier.width(6.dp))
         GlyphIcon(Glyph.CLIP, strings.attach, tint = Ink.Muted, onClick = onAttach)
         Spacer(Modifier.width(14.dp))
         GlyphIcon(Glyph.MIC, strings.voiceMemo, tint = Ink.Muted, onClick = onVoice)
@@ -391,37 +450,6 @@ private fun InputPill(
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun WebToggle(enabled: Boolean, onLabel: String, offLabel: String, onClick: () -> Unit) {
-    Row(
-        Modifier
-            .background(
-                if (enabled) Ink.Cyan.copy(alpha = 0.12f) else Color.Transparent,
-                RoundedCornerShape(14.dp)
-            )
-            .border(
-                1.dp,
-                if (enabled) Ink.BorderBright else Ink.Border,
-                RoundedCornerShape(14.dp)
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            Modifier
-                .size(5.dp)
-                .background(if (enabled) Ink.Cyan else Ink.Dim, RoundedCornerShape(3.dp))
-        )
-        Spacer(Modifier.width(6.dp))
-        Text(
-            if (enabled) onLabel else offLabel,
-            style = MetaStyle.copy(fontSize = 9.sp, letterSpacing = 0.4.sp),
-            color = if (enabled) Ink.Cyan else Ink.Dim
-        )
     }
 }
 

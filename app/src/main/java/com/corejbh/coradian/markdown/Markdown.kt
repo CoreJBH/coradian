@@ -100,7 +100,7 @@ object Markdown {
                 val quoted = StringBuilder()
                 while (i < lines.size) {
                     val match = QUOTE.find(lines[i]) ?: break
-                    if (quoted.isNotEmpty()) quoted.append(' ')
+                    if (quoted.isNotEmpty()) quoted.append('\n')
                     quoted.append(match.groupValues[1].trim())
                     i++
                 }
@@ -115,12 +115,16 @@ object Markdown {
                 continue
             }
 
-            // A paragraph runs until a blank line or the start of another block.
+            // A paragraph runs until a blank line or the start of another
+            // block. Inside it, a single newline is a line break, the way
+            // Obsidian's mobile editor shows a note: what the user typed in the
+            // editor is what the preview shows, line for line. A blank line is
+            // what separates two paragraphs.
             val paragraph = StringBuilder()
             while (i < lines.size) {
                 val current = lines[i]
                 if (current.isBlank() || isBlockStart(current)) break
-                if (paragraph.isNotEmpty()) paragraph.append(' ')
+                if (paragraph.isNotEmpty()) paragraph.append('\n')
                 paragraph.append(current.trim())
                 i++
             }

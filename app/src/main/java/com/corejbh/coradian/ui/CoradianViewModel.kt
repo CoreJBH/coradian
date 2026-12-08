@@ -19,6 +19,7 @@ import com.corejbh.coradian.ai.RankedModel
 import com.corejbh.coradian.ai.WhisperBridge
 import com.corejbh.coradian.data.AppLanguage
 import com.corejbh.coradian.data.Note
+import com.corejbh.coradian.data.NoteOrderStore
 import com.corejbh.coradian.data.SettingsStore
 import com.corejbh.coradian.data.VaultRepository
 import com.corejbh.coradian.graph.LinkIndex
@@ -81,7 +82,11 @@ data class CoradianUiState(
     val downloads: Map<String, Float> = emptyMap(),
     val voice: VoiceState = VoiceState(),
     val busy: Boolean = false,
-    val documentsAttached: Int = 0
+    val documentsAttached: Int = 0,
+    /** Folder path -> note file names in the order the user dragged them into. */
+    val noteOrder: Map<String, List<String>> = emptyMap(),
+    /** Parent folder path -> folder names, likewise dragged into place. */
+    val folderOrder: Map<String, List<String>> = emptyMap()
 ) {
     val strings: Strings get() = LocalizedStrings.of(language)
     val assistantBusy: Boolean get() = status != AiStatus.IDLE
@@ -102,6 +107,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
     private val models = ModelStore(app)
     private val engine = AiEngine(app, vault, settings, models)
     private val audio = AudioDecoder(app)
+    private val orderStore = NoteOrderStore(app)
 
     private val _state = MutableStateFlow(
         CoradianUiState(
@@ -110,7 +116,9 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
             webEnabled = settings.webEnabled,
             modelName = settings.llamaModel,
             whisperName = settings.whisperModel,
-            whisperLanguage = settings.whisperLanguage
+            whisperLanguage = settings.whisperLanguage,
+            noteOrder = orderStore.allNotes(),
+            folderOrder = orderStore.allFolders()
         )
     )
     val state: StateFlow<CoradianUiState> = _state.asStateFlow()
@@ -143,6 +151,21 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun note(path: String): Note? = _state.value.notes.firstOrNull { it.path == path }
+
+    /**
+     * Remembers the order a drawer drag produced for one folder. The vault
+     * itself is untouched: only the sidebar's view of it changes.
+     */
+    fun reorderNotes(folder: String, order: List<String>) {
+        orderStore.saveNotes(folder, order)
+        _state.update { it.copy(noteOrder = it.noteOrder + (folder to order)) }
+    }
+
+    /** The same for folders: a sibling order that is a view, not a rename. */
+    fun reorderFolders(parent: String, order: List<String>) {
+        orderStore.saveFolders(parent, order)
+        _state.update { it.copy(folderOrder = it.folderOrder + (parent to order)) }
+    }
 
     fun createNote(title: String, folder: String?, onCreated: (Note?) -> Unit = {}) {
         viewModelScope.launch {
@@ -409,7 +432,16 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
                 val message = when (event.reason) {
                     AiEvent.Reason.ENGINE_MISSING -> strings.engineMissing
                     AiEvent.Reason.MODEL_MISSING -> strings.modelMissing
-                    AiEvent.Reason.MODEL_LOAD_FAILED -> strings.modelLoadFailed
+                    AiEvent.Reason.MODEL_EMPTY -> strings.modelEmpty
+                    AiEvent.Reason.MODEL_NOT_GGUF -> strings.modelNotGguf
+                    AiEvent.Reason.ARCH_UNSUPPORTED -> String.format(
+                        Locale.US,
+                        strings.modelArchUnsupported,
+                        event.detail ?: "?"
+                    )
+                    AiEvent.Reason.OUT_OF_MEMORY -> strings.modelOutOfMemory
+                    AiEvent.Reason.MODEL_LOAD_FAILED ->
+                        listOfNotNull(strings.modelLoadFailed, event.detail).joinToString("\n")
                     AiEvent.Reason.CONTEXT_FULL -> strings.contextFull
                     AiEvent.Reason.GENERATION_FAILED -> strings.generationFailed
                 }

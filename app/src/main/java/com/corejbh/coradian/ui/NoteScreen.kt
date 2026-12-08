@@ -64,10 +64,13 @@ fun NoteScreen(
     onMove: () -> Unit,
     onShare: () -> Unit,
     onCreateLinked: (String) -> Unit,
+    startEditing: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val strings = state.strings
-    var editing by remember(note.path) { mutableStateOf(false) }
+    // A note the user just created opens in the editor, cursor where the text
+    // should go; a note they opened from the vault opens as a preview.
+    var editing by remember(note.path) { mutableStateOf(startEditing) }
     var draft by remember(note.path) { mutableStateOf(note.content) }
     var menuOpen by remember { mutableStateOf(false) }
 

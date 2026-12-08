@@ -32,7 +32,9 @@ object VaultTree {
     fun rows(
         notes: List<Note>,
         folders: List<String>,
-        expanded: Set<String>
+        expanded: Set<String>,
+        order: Map<String, List<String>> = emptyMap(),
+        folderOrder: Map<String, List<String>> = emptyMap()
     ): List<SidebarRow> {
         val allFolders = LinkedHashSet<String>()
         folders.filter { it.isNotBlank() }.forEach { folder ->
@@ -70,7 +72,10 @@ object VaultTree {
         val out = ArrayList<SidebarRow>()
 
         fun visit(folderPath: String, depth: Int) {
-            val folderNames = childFolders[folderPath].orEmpty().sortedBy { it.lowercase() }
+            val folderNames = NoteOrdering.arrange(
+                childFolders[folderPath].orEmpty(),
+                folderOrder[folderPath].orEmpty()
+            )
             folderNames.forEach { name ->
                 val path = if (folderPath.isEmpty()) name else "$folderPath/$name"
                 val hasChildren = !childFolders[path].isNullOrEmpty() || !childNotes[path].isNullOrEmpty()
@@ -85,8 +90,7 @@ object VaultTree {
                 )
                 if (isExpanded) visit(path, depth + 1)
             }
-            childNotes[folderPath].orEmpty()
-                .sortedBy { it.title.lowercase() }
+            NoteOrdering.apply(childNotes[folderPath].orEmpty(), order[folderPath].orEmpty())
                 .forEach { note ->
                     out += SidebarRow(
                         path = note.path,

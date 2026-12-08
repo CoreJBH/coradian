@@ -1,10 +1,18 @@
 // JNI bridge to llama.cpp for Coradian's on-device agent.
 //
 // The Kotlin side owns all policy — which model is loaded, what the prompt
-// looks like, which tools exist, when to unload. This file does exactly four
-// things: load a GGUF, apply the model's own chat template, run a token loop
-// that streams pieces back to Kotlin, and free everything. No prompt text and
-// no generated text is ever written to a file or a log here.
+// looks like, which tools exist, when to unload. This file does exactly five
+// things: read a GGUF header, load a GGUF, apply the model's own chat template,
+// run a token loop that streams pieces back to Kotlin, and free everything. No
+// prompt text and no generated text is ever written to a file or a log here.
+//
+// v1.1.1 replaced llama.cpp b6300, which could not read the Qwen3.5 family: its
+// GGUF declares `general.architecture = qwen35`, an architecture b6300 had never
+// heard of, so llama_model_load_from_file() returned NULL for a file that was
+// downloaded perfectly. The bundled tree is now llama.cpp v1.1.1 (qwen35,
+// qwen35moe and qwen3next included), and a failed load now returns the engine's
+// own reason — bad magic, unknown architecture, or out of memory — instead of a
+// single opaque NULL.
 
 #include <jni.h>
 
@@ -13,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <unistd.h>
@@ -30,6 +39,183 @@ std::string to_string(JNIEnv * env, jstring value) {
     return out;
 }
 
+// ---------------------------------------------------------------- diagnostics
+//
+// llama.cpp writes load problems through ggml's log callback. We capture the
+// last warning/error line so the app can say *why* a model did not load, and
+// we print nothing: a model path or a chat template is not something to leak
+// into logcat.
+std::mutex g_problem_mutex;
+std::string g_last_problem;
+
+void log_callback(ggml_log_level level, const char * text, void *) {
+    if (text == nullptr) return;
+    if (level != GGML_LOG_LEVEL_ERROR && level != GGML_LOG_LEVEL_WARN) return;
+    std::string line(text);
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ')) {
+        line.pop_back();
+    }
+    if (line.empty()) return;
+    std::lock_guard<std::mutex> lock(g_problem_mutex);
+    g_last_problem = line.size() > 400 ? line.substr(0, 400) : line;
+}
+
+void clear_problem() {
+    std::lock_guard<std::mutex> lock(g_problem_mutex);
+    g_last_problem.clear();
+}
+
+std::string take_problem() {
+    std::lock_guard<std::mutex> lock(g_problem_mutex);
+    return g_last_problem;
+}
+
+// --------------------------------------------------------------- GGUF header
+//
+// Enough of the format to answer two questions without loading a gigabyte:
+// is this a GGUF at all (the four magic bytes), and which architecture does it
+// declare (`general.architecture`). A Hugging Face error page saved as a model
+// file fails the first; a newer architecture than the engine knows passes the
+// first and is named by the second.
+constexpr size_t HEADER_WINDOW = 1u << 18;  // 256 KiB: the metadata block always starts here
+
+class HeaderReader {
+public:
+    HeaderReader(const uint8_t * data, size_t size) : data_(data), size_(size) {}
+
+    bool u32(uint32_t & out) {
+        if (pos_ + 4 > size_) return false;
+        std::memcpy(&out, data_ + pos_, 4);
+        pos_ += 4;
+        return true;
+    }
+
+    bool u64(uint64_t & out) {
+        if (pos_ + 8 > size_) return false;
+        std::memcpy(&out, data_ + pos_, 8);
+        pos_ += 8;
+        return true;
+    }
+
+    bool str(std::string & out) {
+        uint64_t len = 0;
+        if (!u64(len)) return false;
+        if (len > size_ || pos_ + len > size_) return false;
+        out.assign(reinterpret_cast<const char *>(data_ + pos_), static_cast<size_t>(len));
+        pos_ += static_cast<size_t>(len);
+        return true;
+    }
+
+    /** Walks past one value of GGUF type `type`. */
+    bool skip(uint32_t type) {
+        uint64_t len = 0;
+        uint32_t inner = 0;
+        switch (type) {
+            case 0: case 1: case 7: return advance(1);   // u8, i8, bool
+            case 2: case 3: return advance(2);           // u16, i16
+            case 4: case 5: case 6: return advance(4);   // u32, i32, f32
+            case 10: case 11: case 12: return advance(8); // u64, i64, f64
+            case 8: {                                     // string
+                std::string ignored;
+                return str(ignored);
+            }
+            case 9: {                                     // array
+                if (!u32(inner)) return false;
+                if (!u64(len)) return false;
+                for (uint64_t i = 0; i < len; ++i) if (!skip(inner)) return false;
+                return true;
+            }
+            default: return false;
+        }
+    }
+
+    bool magic() {
+        if (size_ < 4) return false;
+        return std::memcmp(data_, "GGUF", 4) == 0;
+    }
+
+    bool version(uint32_t & out) {
+        pos_ = 4;
+        return u32(out);
+    }
+
+private:
+    bool advance(size_t count) {
+        if (pos_ + count > size_) return false;
+        pos_ += count;
+        return true;
+    }
+
+    const uint8_t * data_;
+    size_t size_;
+    size_t pos_ = 0;
+};
+
+struct Header {
+    bool gguf = false;
+    uint32_t version = 0;
+    std::string architecture;
+    std::string error;
+};
+
+Header read_header(const std::string & path) {
+    Header header;
+    FILE * file = std::fopen(path.c_str(), "rb");
+    if (file == nullptr) {
+        header.error = "FILE_MISSING";
+        return header;
+    }
+    std::vector<uint8_t> window(HEADER_WINDOW);
+    const size_t read = std::fread(window.data(), 1, window.size(), file);
+    std::fclose(file);
+    if (read < 8) {
+        header.error = "FILE_EMPTY";
+        return header;
+    }
+    HeaderReader reader(window.data(), read);
+    if (!reader.magic()) {
+        header.error = "NOT_GGUF";
+        return header;
+    }
+    header.gguf = true;
+    if (!reader.version(header.version) || header.version < 2 || header.version > 3) {
+        header.error = "UNSUPPORTED_VERSION";
+        return header;
+    }
+    uint64_t tensor_count = 0;
+    uint64_t kv_count = 0;
+    if (!reader.u64(tensor_count) || !reader.u64(kv_count)) {
+        header.error = "TRUNCATED";
+        return header;
+    }
+    for (uint64_t i = 0; i < kv_count; ++i) {
+        std::string key;
+        if (!reader.str(key)) {
+            header.error = "TRUNCATED";
+            return header;
+        }
+        uint32_t type = 0;
+        if (!reader.u32(type)) {
+            header.error = "TRUNCATED";
+            return header;
+        }
+        if (key == "general.architecture" && type == 8) {
+            std::string arch;
+            if (reader.str(arch)) header.architecture = arch;
+            return header;
+        }
+        if (!reader.skip(type)) {
+            // The key we want was not in the window we read; let the engine
+            // answer instead of guessing.
+            header.error = "TRUNCATED";
+            return header;
+        }
+    }
+    return header;
+}
+
+// ------------------------------------------------------------------- session
+
 struct Session {
     llama_model * model = nullptr;
     llama_context * ctx = nullptr;
@@ -41,6 +227,10 @@ struct Session {
 
 Session * as_session(jlong handle) {
     return reinterpret_cast<Session *>(static_cast<intptr_t>(handle));
+}
+
+void install_log_callback() {
+    llama_log_set(log_callback, nullptr);
 }
 
 // Tokenizes into `out`; returns false when the prompt does not fit.
@@ -83,7 +273,29 @@ extern "C" {
 
 JNIEXPORT void JNICALL
 Java_com_corejbh_coradian_ai_LlamaBridge_nativeBackendInit(JNIEnv *, jobject) {
+    install_log_callback();
     llama_backend_init();
+}
+
+/** The engine's own words for the last load failure, or an empty string. */
+JNIEXPORT jstring JNICALL
+Java_com_corejbh_coradian_ai_LlamaBridge_nativeLastError(JNIEnv * env, jobject) {
+    const std::string problem = take_problem();
+    return env->NewStringUTF(problem.c_str());
+}
+
+/**
+ * Reads a GGUF's declared architecture (`qwen35`, `llama`, ...) without loading
+ * it, or a short reason when the file is not a GGUF at all.
+ */
+JNIEXPORT jstring JNICALL
+Java_com_corejbh_coradian_ai_LlamaBridge_nativeInspectModel(JNIEnv * env, jobject, jstring path) {
+    const std::string model_path = to_string(env, path);
+    if (model_path.empty()) return env->NewStringUTF("FILE_MISSING");
+    const Header header = read_header(model_path);
+    if (!header.gguf) return env->NewStringUTF(header.error.c_str());
+    if (header.architecture.empty()) return env->NewStringUTF(header.error.empty() ? "GGUF" : header.error.c_str());
+    return env->NewStringUTF(header.architecture.c_str());
 }
 
 JNIEXPORT jlong JNICALL
@@ -92,12 +304,13 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstri
     const std::string model_path = to_string(env, path);
     if (model_path.empty()) return 0;
 
+    install_log_callback();
     llama_backend_init();
+    clear_problem();
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = 0;
-    mparams.use_mmap = true;
-    mparams.use_mlock = false;
+    mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
     mparams.check_tensors = false;
 
     llama_model * model = llama_model_load_from_file(model_path.c_str(), mparams);
@@ -111,7 +324,7 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstri
     cparams.n_threads_batch = n_threads > 0 ? n_threads : 4;
     cparams.embeddings = false;
     cparams.offload_kqv = false;
-    cparams.flash_attn = false;
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cparams.no_perf = true;
 
     llama_context * ctx = llama_init_from_model(model, cparams);

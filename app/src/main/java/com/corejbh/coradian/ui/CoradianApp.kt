@@ -46,10 +46,13 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
     val context = LocalContext.current
 
     var splashVisible by remember { mutableStateOf(true) }
+    var welcomeTyped by rememberSaveable { mutableStateOf(false) }
     var route by rememberSaveable { mutableStateOf("home") }
     var notePath by rememberSaveable { mutableStateOf<String?>(null) }
     var drawerOpen by rememberSaveable { mutableStateOf(false) }
 
+    // The note a creation just produced, so it opens straight in the editor.
+    var editOnOpen by remember { mutableStateOf<String?>(null) }
     var promptNewNote by remember { mutableStateOf<String?>(null) }
     var promptNewNoteActive by remember { mutableStateOf(false) }
     var promptNewFolder by remember { mutableStateOf<String?>(null) }
@@ -92,17 +95,6 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
         Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
             CyberBackground(Modifier.fillMaxSize())
             when (route) {
-                "graph" -> GraphScreen(
-                    notes = state.notes,
-                    index = state.index,
-                    strings = strings,
-                    onBack = { route = "home" },
-                    onOpenNote = { note ->
-                        notePath = note.path
-                        route = "note"
-                    }
-                )
-
                 "settings" -> SettingsScreen(
                     state = state,
                     onBack = { route = "home" },
@@ -139,7 +131,9 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                         NoteScreen(
                             note = note,
                             state = state,
+                            startEditing = editOnOpen == note.path,
                             onBack = {
+                                editOnOpen = null
                                 notePath = null
                                 route = "home"
                             },
@@ -159,6 +153,7 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                             onCreateLinked = { title ->
                                 viewModel.createNote(title, null) { created ->
                                     if (created != null) {
+                                        editOnOpen = created.path
                                         notePath = created.path
                                         route = "note"
                                     }
@@ -173,7 +168,6 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                     onOpenDrawer = { drawerOpen = true },
                     onNewNote = { promptNewNoteActive = true },
                     onOpenSettings = { route = "settings" },
-                    onOpenGraph = { route = "graph" },
                     onOpenNote = { note ->
                         notePath = note.path
                         route = "note"
@@ -181,7 +175,6 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                     onSend = viewModel::send,
                     onAttach = { attachLauncher.launch(arrayOf("*/*")) },
                     onVoice = { voiceLauncher.launch(arrayOf("audio/*")) },
-                    onToggleWeb = { viewModel.setWebEnabled(!state.webEnabled) },
                     onStop = viewModel::stopAnswering,
                     onNewChat = viewModel::newChat,
                     onImport = {
@@ -194,7 +187,9 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                             if (count == 0) viewModel.message(strings.nothingImported)
                             else shareFile(context, file, "application/zip", strings.exportVault)
                         }
-                    }
+                    },
+                    typeWelcome = !welcomeTyped,
+                    onWelcomeTyped = { welcomeTyped = true }
                 )
             }
 
@@ -218,7 +213,6 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                 onRename = { path, isFolder -> renameTarget = path to isFolder },
                 onMove = { path, isFolder -> moveTarget = path to isFolder },
                 onDelete = { path, isFolder -> deleteTarget = path to isFolder },
-                onOpenGraph = { drawerOpen = false; route = "graph" },
                 onOpenSettings = { drawerOpen = false; route = "settings" },
                 onToggleAi = { viewModel.setAiEnabled(!state.aiEnabled) },
                 onImport = {
@@ -233,7 +227,9 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                         if (count == 0) viewModel.message(strings.nothingImported)
                         else shareFile(context, file, "application/zip", strings.exportVault)
                     }
-                }
+                },
+                onReorderNotes = viewModel::reorderNotes,
+                onReorderFolders = viewModel::reorderFolders
             )
         }
 
@@ -269,6 +265,7 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                 viewModel.createNote(title, promptNewNote) { created ->
                     if (created != null) {
                         drawerOpen = false
+                        editOnOpen = created.path
                         notePath = created.path
                         route = "note"
                     }

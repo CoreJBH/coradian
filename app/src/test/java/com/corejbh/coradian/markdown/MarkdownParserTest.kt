@@ -31,10 +31,48 @@ class MarkdownParserTest {
     }
 
     @Test
-    fun `joins paragraph lines with a space`() {
-        val blocks = Markdown.parse("one\ntwo\nthree\n\nnext")
+    fun `keeps a single newline inside a paragraph as a line break`() {
+        // The editor shows three lines; the preview must show three lines too.
+        val source = "미리보기랑\n편집이랑\n다름"
+        val blocks = Markdown.parse(source)
+        assertEquals(1, blocks.size)
+        val paragraph = blocks[0] as MdBlock.Paragraph
+        assertEquals(source, paragraph.runs.joinToString("") { it.text })
+        assertEquals(2, paragraph.runs.joinToString("") { it.text }.count { it == '\n' })
+    }
+
+    @Test
+    fun `a blank line is still what separates two paragraphs`() {
+        val blocks = Markdown.parse("one\ntwo\n\nthree")
         assertEquals(2, blocks.size)
-        assertEquals("one two three", (blocks[0] as MdBlock.Paragraph).runs.single().text)
+        assertEquals("one\ntwo", (blocks[0] as MdBlock.Paragraph).runs.joinToString("") { it.text })
+        assertEquals("three", (blocks[1] as MdBlock.Paragraph).runs.joinToString("") { it.text })
+    }
+
+    @Test
+    fun `preview line breaks match the lines that were typed`() {
+        val source = buildString {
+            append("# 회의 메모\n")
+            append("첫째 줄\n")
+            append("둘째 줄\n")
+            append("\n")
+            append("- 항목 하나\n")
+            append("- 항목 둘\n")
+        }
+        val blocks = Markdown.parse(source)
+        val preview = blocks.joinToString("\n") { block ->
+            when (block) {
+                is MdBlock.Heading -> block.runs.joinToString("") { it.text }
+                is MdBlock.Paragraph -> block.runs.joinToString("") { it.text }
+                is MdBlock.ListItem -> block.runs.joinToString("") { it.text }
+                else -> ""
+            }
+        }
+        assertEquals(
+            "회의 메모\n첫째 줄\n둘째 줄\n항목 하나\n항목 둘",
+            preview
+        )
+        assertTrue((blocks[1] as MdBlock.Paragraph).runs.joinToString("") { it.text }.contains('\n'))
     }
 
     @Test
@@ -123,9 +161,9 @@ class MarkdownParserTest {
     }
 
     @Test
-    fun `parses quotes and joins their lines`() {
+    fun `parses quotes and keeps their line breaks`() {
         val quote = Markdown.parse("> first\n> second\n\nbody").first() as MdBlock.Quote
-        assertEquals("first second", quote.runs.single().text)
+        assertEquals("first\nsecond", quote.runs.joinToString("") { it.text })
     }
 
     @Test

@@ -29,11 +29,23 @@ sealed interface AiEvent {
 
     data class Done(val text: String, val elapsedMillis: Long, val tools: List<String>) : AiEvent
 
-    data class Failed(val reason: Reason) : AiEvent
+    data class Failed(val reason: Reason, val detail: String? = null) : AiEvent
 
     data object Unloaded : AiEvent
 
-    enum class Reason { ENGINE_MISSING, MODEL_MISSING, MODEL_LOAD_FAILED, CONTEXT_FULL, GENERATION_FAILED }
+    enum class Reason {
+        ENGINE_MISSING,
+        MODEL_MISSING,
+        MODEL_EMPTY,
+        MODEL_NOT_GGUF,
+
+        /** The file is a GGUF, but this engine has no reader for its architecture. */
+        ARCH_UNSUPPORTED,
+        OUT_OF_MEMORY,
+        MODEL_LOAD_FAILED,
+        CONTEXT_FULL,
+        GENERATION_FAILED
+    }
 }
 
 /** One turn of a conversation, as the model sees it. */
@@ -65,6 +77,10 @@ class AiEngine(
     private val generationLock = Mutex()
     private var handle: Long = 0L
     private var loadedPath: String? = null
+
+    /** The architecture the last inspected model file declares, when it had one. */
+    @Volatile
+    private var inspectedArch: String? = null
 
     @Volatile
     private var cancelled = false
@@ -98,16 +114,51 @@ class AiEngine(
         if (!LlamaBridge.available()) return AiEvent.Reason.ENGINE_MISSING
         val file = models.file(settings.llamaModel) ?: models.firstModel()
             ?: return AiEvent.Reason.MODEL_MISSING
+
+        // Read the header before committing a gigabyte to memory: a saved web
+        // page and a truncated file are told apart here, and the architecture
+        // is named when the engine is the thing that is too old.
+        val probe = withContext(Dispatchers.IO) { LlamaBridge.inspect(file.absolutePath) }
+        when (probe) {
+            LlamaBridge.FILE_MISSING -> return AiEvent.Reason.MODEL_MISSING
+            LlamaBridge.FILE_EMPTY -> return AiEvent.Reason.MODEL_EMPTY
+            LlamaBridge.NOT_GGUF -> return AiEvent.Reason.MODEL_NOT_GGUF
+        }
+        inspectedArch = probe.takeIf { it.isNotBlank() }
+
         val threads = (Runtime.getRuntime().availableProcessors() - 1).coerceIn(2, 6)
         val newHandle = withContext(Dispatchers.IO) {
             LlamaBridge.load(file.absolutePath, CONTEXT_SIZE, threads, 512)
         }
-        if (newHandle == 0L) return AiEvent.Reason.MODEL_LOAD_FAILED
+        if (newHandle == 0L) {
+            val reason = LlamaBridge.lastError()
+            return when {
+                reason.contains("unknown model architecture", true) ||
+                    reason.contains("unsupported model architecture", true) ->
+                    AiEvent.Reason.ARCH_UNSUPPORTED
+                reason.contains("allocate", true) || reason.contains("out of memory", true) ->
+                    AiEvent.Reason.OUT_OF_MEMORY
+                else -> AiEvent.Reason.MODEL_LOAD_FAILED
+            }
+        }
         handle = newHandle
         loadedPath = file.absolutePath
         if (settings.llamaModel != file.name) settings.llamaModel = file.name
         cancelled = false
         null
+    }
+
+    /**
+     * The engine's own message for the failure [load] just reported, for the
+     * cases where it is the only thing that knows what went wrong.
+     */
+    fun lastLoadDetail(): String? = LlamaBridge.lastError().takeIf { it.isNotBlank() }
+
+    /** What to show beside a load failure: an architecture name, or the engine's words. */
+    fun detailFor(reason: AiEvent.Reason): String? = when (reason) {
+        AiEvent.Reason.ARCH_UNSUPPORTED -> inspectedArch ?: lastLoadDetail()
+        AiEvent.Reason.MODEL_LOAD_FAILED, AiEvent.Reason.OUT_OF_MEMORY -> lastLoadDetail()
+        else -> null
     }
 
     /**
@@ -126,7 +177,7 @@ class AiEngine(
         cancelled = false
         val loadFailure = load()
         if (loadFailure != null) {
-            onEvent(AiEvent.Failed(loadFailure))
+            onEvent(AiEvent.Failed(loadFailure, detailFor(loadFailure)))
             return@withLock
         }
         onEvent(AiEvent.LoadingModel)

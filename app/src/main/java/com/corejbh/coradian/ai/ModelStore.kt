@@ -113,9 +113,19 @@ class ModelStore(private val context: Context) {
                 readTimeout = 30_000
                 instanceFollowRedirects = true
                 setRequestProperty("User-Agent", "Coradian/1.1 (on-device model download)")
+                // Hugging Face answers with a redirect to its CDN; asking for the
+                // bytes avoids the HTML page a browser would land on.
+                setRequestProperty("Accept", "application/octet-stream")
             }
             val code = connection.responseCode
             if (code !in 200..299) throw IllegalStateException("HTTP $code")
+            val contentType = connection.contentType.orEmpty()
+            if (contentType.startsWith("text/html", true) ||
+                contentType.startsWith("application/json", true) ||
+                contentType.startsWith("application/xml", true)
+            ) {
+                throw IllegalStateException("HTTP $code $contentType")
+            }
             val total = connection.contentLengthLong.takeIf { it > 0 } ?: candidate.sizeBytes
             var written = 0L
             var lastReport = 0L
@@ -137,6 +147,17 @@ class ModelStore(private val context: Context) {
                 }
             }
             onProgress(DownloadProgress(target.name, written, total))
+            // A short file is a dropped connection, and a file without the GGUF
+            // magic is an error page: neither is worth keeping under a name the
+            // engine will later try to load.
+            if (total > 0 && written < total) {
+                part.delete()
+                throw IllegalStateException("SHORT_FILE $written/$total")
+            }
+            if (target.name.endsWith(".gguf", true) && !hasGgufMagic(part)) {
+                part.delete()
+                throw IllegalStateException("NOT_GGUF")
+            }
             if (target.exists()) target.delete()
             if (!part.renameTo(target)) {
                 part.delete()
@@ -149,6 +170,15 @@ class ModelStore(private val context: Context) {
         } finally {
             connection?.disconnect()
         }
+    }
+
+    private fun hasGgufMagic(file: File): Boolean = try {
+        file.inputStream().use { input ->
+            val head = ByteArray(4)
+            input.read(head) == 4 && String(head, Charsets.US_ASCII) == "GGUF"
+        }
+    } catch (_: Exception) {
+        false
     }
 
     private fun safeName(name: String): String {
