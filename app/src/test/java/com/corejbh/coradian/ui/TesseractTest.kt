@@ -3,7 +3,9 @@ package com.corejbh.coradian.ui
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class TesseractTest {
 
@@ -59,5 +61,37 @@ class TesseractTest {
     fun `depth varies, which is what shades the near cube brighter`() {
         val depths = Tesseract.project(0.9f, 0.7f, 0.34f, 0.16f).map { it.depth }
         assertTrue(depths.max() - depths.min() > 0.2f)
+    }
+
+    @Test
+    fun `a full turn never collapses the sixteen corners into a flat square`() {
+        // The v1.1.0 projection held its tilt fixed and divided w by 3.15 - 0.55w,
+        // so once every revolution the corners landed on top of each other and the
+        // mark drew as a single square with an X through it. Sweep the whole turn
+        // and count where the corners actually land: a real hypercube keeps its
+        // silhouette at every angle.
+        var worst = Int.MAX_VALUE
+        var worstAngle = 0f
+        for (step in 0 until 720) {
+            val angle = step * 2f * PI.toFloat() / 720f
+            val points = Tesseract.frame(angle, radius = 1f)
+            val distinct = points
+                .map { "${(it.x * 100).roundToInt()}:${(it.y * 100).roundToInt()}" }
+                .toSet()
+                .size
+            if (distinct < worst) {
+                worst = distinct
+                worstAngle = angle
+            }
+        }
+        assertTrue("collapsed to $worst corners at $worstAngle", worst >= 14)
+    }
+
+    @Test
+    fun `the two cells of the hypercube stay at different scales`() {
+        // d4 = 2.8 puts the far cell at roughly half the near cell's size, which is
+        // what makes the inner cube read as inside the outer one.
+        val farNearRatio = (Tesseract.D4 - 1f) / (Tesseract.D4 + 1f)
+        assertEquals(1.8f / 3.8f, farNearRatio, 0.0001f)
     }
 }
