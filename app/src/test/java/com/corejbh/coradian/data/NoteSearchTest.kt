@@ -1,0 +1,122 @@
+package com.corejbh.coradian.data
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class NoteSearchTest {
+
+    private fun note(path: String, title: String, body: String = "", modified: Long = 0L) =
+        Note(path, title, "# $title\n\n$body", modified, body.length.toLong())
+
+    private val speed = note(
+        "업무/음속측정기 사용법.md",
+        "음속측정기 사용법",
+        "전원 버튼을 3초 누르면 켜지고, 측정은 벽에서 1미터 떨어져서 한다."
+    )
+    private val password = note(
+        "회사/회사 비밀번호.md",
+        "회사 비밀번호",
+        "사내 포털 비밀번호는 4821-7730 이다. 분기마다 바뀐다."
+    )
+    private val cat = note("메모/고양이.md", "고양이", "밥을 잘 먹는다. 사료는 하루 두 번.")
+    private val wallet = note("Notes/Wallet.md", "Wallet", "backup checklist for the seed phrase")
+
+    private val vault = listOf(speed, password, cat, wallet)
+
+    private fun titles(query: String) = NoteSearch.rank(vault, query).map { it.note.title }
+
+    @Test
+    fun `matches a title when a filler word rides on the end`() {
+        assertEquals("음속측정기 사용법", titles("음속측정기 사용법좀").first())
+    }
+
+    @Test
+    fun `matches when the space moves or disappears`() {
+        assertEquals("음속측정기 사용법", titles("음속측정기사용법").first())
+        assertEquals("음속측정기 사용법", titles("음속 측정기 사용법").first())
+    }
+
+    @Test
+    fun `matches a password note through a particle`() {
+        assertEquals("회사 비밀번호", titles("회사 비밀번호좀").first())
+        assertEquals("회사 비밀번호", titles("회사 비밀번호는?").first())
+        assertEquals("회사 비밀번호", titles("비밀번호가 뭐야").first())
+    }
+
+    @Test
+    fun `ignores the chatter around the question`() {
+        assertEquals("음속측정기 사용법", titles("오늘 회사에서 음속측정기 사용법을 물어봤는데 알려줘").first())
+    }
+
+    @Test
+    fun `survives a reordered question`() {
+        val hits = NoteSearch.rank(vault, "사용법 음속측정기")
+        assertEquals("음속측정기 사용법", hits.first().note.title)
+        assertTrue(hits.first().score > 0.0)
+    }
+
+    @Test
+    fun `keeps a word that merely ends in a particle whole`() {
+        // 고양이 → 고양 would be wrong; the unmodified spelling has to still win.
+        assertEquals("고양", NoteSearch.stripSuffix("고양이"))
+        assertEquals("고양이", titles("고양이 밥").first())
+        assertEquals("고양이", titles("고양이는").first())
+    }
+
+    @Test
+    fun `a particle is not taken from a two character word`() {
+        assertEquals("회의", NoteSearch.stripSuffix("회의"))
+        assertEquals("비밀번호", NoteSearch.stripSuffix("비밀번호좀"))
+        assertEquals("사용법", NoteSearch.stripSuffix("사용법은"))
+        assertEquals("음속측정기", NoteSearch.stripSuffix("음속측정기"))
+    }
+
+    @Test
+    fun `an exact title outranks a word in a body`() {
+        val bodyOnly = note("메모/장비.md", "장비", "음속측정기 사용법은 따로 적어 두었다.")
+        val hits = NoteSearch.rank(listOf(bodyOnly, speed), "음속측정기 사용법")
+        assertEquals("음속측정기 사용법", hits.first().note.title)
+        assertTrue(hits.first().score > hits[1].score)
+    }
+
+    @Test
+    fun `an unrelated question matches nothing`() {
+        assertEquals(emptyList<String>(), titles("오늘 날씨 어때"))
+        assertEquals(emptyList<String>(), titles("nothing here"))
+    }
+
+    @Test
+    fun `english matching is unchanged`() {
+        assertEquals("Wallet", titles("wallet").first())
+        assertEquals("Wallet", titles("backup checklist").first())
+    }
+
+    @Test
+    fun `an empty query lists the vault as it was given`() {
+        val hits = NoteSearch.rank(vault, "   ")
+        assertEquals(vault.map { it.path }, hits.map { it.note.path })
+        assertTrue(hits.all { it.score == 0.0 })
+    }
+
+    @Test
+    fun `bigram ratio measures shared character pairs`() {
+        assertEquals(1.0, NoteSearch.bigramRatio("음속측정기", "음속측정기"), 0.001)
+        assertEquals(0.0, NoteSearch.bigramRatio("가나다라", "xyz"), 0.001)
+        assertTrue(NoteSearch.bigramRatio("사용법음속", "음속측정기사용법") > 0.6)
+    }
+
+    @Test
+    fun `squashing drops spaces, case and punctuation`() {
+        assertEquals("음속측정기사용법", NoteSearch.squash("음속 측정기, 사용법!"))
+        assertEquals("walletbackup", NoteSearch.squash("Wallet Backup"))
+    }
+
+    @Test
+    fun `a longer question can still find the note it is about`() {
+        // Two conversational words the note does not contain; the weighted
+        // coverage of the specific ones has to carry it.
+        val hits = NoteSearch.rank(vault, "혹시 그 음속측정기 사용법 알려줄래")
+        assertEquals("음속측정기 사용법", hits.first().note.title)
+    }
+}

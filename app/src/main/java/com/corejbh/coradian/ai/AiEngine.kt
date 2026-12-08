@@ -2,8 +2,10 @@ package com.corejbh.coradian.ai
 
 import android.content.Context
 import com.corejbh.coradian.data.AppLanguage
+import com.corejbh.coradian.data.NoteHit
 import com.corejbh.coradian.data.SettingsStore
 import com.corejbh.coradian.data.VaultRepository
+import com.corejbh.coradian.data.VaultSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -200,16 +202,22 @@ class AiEngine(
 
         val tools = AgentTools(vault, webEnabled = { webEnabled })
         val snapshot = vault.snapshot()
-        val system = Prompt.system(
+        val turns = history.filter { it.role == "user" || it.role == "assistant" }
+        // Read the vault before the model writes anything. A 2B model on a phone
+        // does not reliably decide to call search_notes, and when it does not it
+        // answers from nowhere; the search that fills this turn's context is the
+        // same one the tool would run, so the note is already in front of it.
+        val question = turns.lastOrNull { it.role == "user" }?.content.orEmpty()
+        val hits = if (question.isBlank()) emptyList() else
+            vault.rankedSearch(question, snapshot.notes, limit = 12)
+        val conversation = buildConversation(
+            handle = activeHandle,
             language = language,
-            today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()),
-            noteCount = snapshot.notes.size,
-            folderCount = snapshot.folders.size,
-            webEnabled = webEnabled
-        )
-        val conversation = ArrayList<AiMessage>()
-        conversation += AiMessage("system", system)
-        conversation += history.filter { it.role == "user" || it.role == "assistant" }
+            snapshot = snapshot,
+            webEnabled = webEnabled,
+            turns = turns,
+            hits = hits
+        ).toMutableList()
 
         val usedTools = ArrayList<String>()
         val startedAt = System.currentTimeMillis()
@@ -335,13 +343,57 @@ class AiEngine(
     }
 
     /**
+     * The system message plus the turns, fitted to the context window.
+     *
+     * The vault context is the one part that grows with the answer's budget, so
+     * it is the part that gives way: three sizes are tried with the model's own
+     * tokenizer, and the largest that leaves room for the answer and a tool
+     * result wins. A 4096-token window with 1024 reserved for the reply cannot
+     * hold a page of notes and a chat at once.
+     */
+    private fun buildConversation(
+        handle: Long,
+        language: AppLanguage,
+        snapshot: VaultSnapshot,
+        webEnabled: Boolean,
+        turns: List<AiMessage>,
+        hits: List<NoteHit>
+    ): List<AiMessage> {
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val room = contextLimit(handle) - TOOL_RESULT_RESERVE
+        var smallest = emptyList<AiMessage>()
+        for (budget in CONTEXT_BUDGETS) {
+            val system = Prompt.system(
+                language = language,
+                today = today,
+                noteCount = snapshot.notes.size,
+                folderCount = snapshot.folders.size,
+                webEnabled = webEnabled,
+                vaultContext = VaultContext.build(hits, snapshot.notes, budget)
+            )
+            val candidate = fitConversation(
+                handle,
+                listOf(AiMessage("system", system)) + turns,
+                reservedTokens = MAX_NEW_TOKENS
+            )
+            smallest = candidate
+            val tokens = LlamaBridge.countTokens(handle, renderForCounting(handle, candidate))
+            if (tokens in 0..room) return candidate
+        }
+        return smallest
+    }
+
+    private fun contextLimit(handle: Long, reservedTokens: Int = MAX_NEW_TOKENS): Int =
+        (LlamaBridge.contextSize(handle) - reservedTokens - 16).coerceAtLeast(512)
+
+    /**
      * Drops the oldest turns until the prompt fits, keeping the system message
      * and the newest exchange. A model with a 4k context and a long chat would
      * otherwise fail in the middle of an answer.
      */
     fun fitConversation(handle: Long, conversation: List<AiMessage>, reservedTokens: Int): List<AiMessage> {
         if (conversation.isEmpty()) return conversation
-        val limit = (LlamaBridge.contextSize(handle) - reservedTokens - 16).coerceAtLeast(512)
+        val limit = contextLimit(handle, reservedTokens)
         var working = conversation
         var prompt = renderForCounting(handle, working)
         var tokens = LlamaBridge.countTokens(handle, prompt)
@@ -374,5 +426,23 @@ class AiEngine(
         const val MAX_TOOL_ROUNDS = 3
         const val TEMPERATURE = 0.6f
         const val TOP_P = 0.95f
+
+        /**
+         * Vault-context sizes tried, largest first: a page of notes, a shorter
+         * excerpt, a hint, and finally none. The first that fits wins.
+         */
+        val CONTEXT_BUDGETS = intArrayOf(
+            VaultContext.DEFAULT_BUDGET,
+            1600,
+            800,
+            0
+        )
+
+        /**
+         * Tokens kept free for the result of a tool call made in this turn: a
+         * `read_note` of a long note is added to the same window the answer is
+         * being written from.
+         */
+        const val TOOL_RESULT_RESERVE = 400
     }
 }

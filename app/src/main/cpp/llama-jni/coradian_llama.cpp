@@ -27,16 +27,31 @@
 #include <unistd.h>
 
 #include "llama.h"
+#include "utf8.h"
 
 namespace {
 
+/** A Java string as UTF-8. `GetStringUTFChars` returns modified UTF-8 (CESU-8),
+ * which breaks an emoji or any other supplementary character into surrogate
+ * halves; the UTF-16 units are converted here instead. */
 std::string to_string(JNIEnv * env, jstring value) {
     if (value == nullptr) return {};
-    const char * chars = env->GetStringUTFChars(value, nullptr);
-    if (chars == nullptr) return {};
-    std::string out(chars);
-    env->ReleaseStringUTFChars(value, chars);
+    const jsize length = env->GetStringLength(value);
+    if (length <= 0) return {};
+    const jchar * units = env->GetStringChars(value, nullptr);
+    if (units == nullptr) return {};
+    std::string out = coradian::utf8::from_utf16(
+        reinterpret_cast<const char16_t *>(units), static_cast<size_t>(length));
+    env->ReleaseStringChars(value, units);
     return out;
+}
+
+/** UTF-8 as a Java string, decoded codepoint by codepoint (never `NewStringUTF`,
+ * which would reject a 4-byte sequence and turn Korean split bytes into '?'). */
+jstring to_jstring(JNIEnv * env, const std::string & text) {
+    const std::u16string units = coradian::utf8::to_utf16(text);
+    return env->NewString(reinterpret_cast<const jchar *>(units.data()),
+                          static_cast<jsize>(units.size()));
 }
 
 // ---------------------------------------------------------------- diagnostics
@@ -281,7 +296,7 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeBackendInit(JNIEnv *, jobject) {
 JNIEXPORT jstring JNICALL
 Java_com_corejbh_coradian_ai_LlamaBridge_nativeLastError(JNIEnv * env, jobject) {
     const std::string problem = take_problem();
-    return env->NewStringUTF(problem.c_str());
+    return to_jstring(env, problem);
 }
 
 /**
@@ -291,11 +306,11 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeLastError(JNIEnv * env, jobject) 
 JNIEXPORT jstring JNICALL
 Java_com_corejbh_coradian_ai_LlamaBridge_nativeInspectModel(JNIEnv * env, jobject, jstring path) {
     const std::string model_path = to_string(env, path);
-    if (model_path.empty()) return env->NewStringUTF("FILE_MISSING");
+    if (model_path.empty()) return to_jstring(env, "FILE_MISSING");
     const Header header = read_header(model_path);
-    if (!header.gguf) return env->NewStringUTF(header.error.c_str());
-    if (header.architecture.empty()) return env->NewStringUTF(header.error.empty() ? "GGUF" : header.error.c_str());
-    return env->NewStringUTF(header.architecture.c_str());
+    if (!header.gguf) return to_jstring(env, header.error);
+    if (header.architecture.empty()) return to_jstring(env, header.error.empty() ? "GGUF" : header.error);
+    return to_jstring(env, header.architecture);
 }
 
 JNIEXPORT jlong JNICALL
@@ -391,7 +406,7 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeFormatChat(JNIEnv * env, jobject,
                                                           jobjectArray contents,
                                                           jboolean add_assistant) {
     Session * session = as_session(handle);
-    if (session == nullptr) return env->NewStringUTF("");
+    if (session == nullptr) return to_jstring(env, "");
 
     const jsize count = env->GetArrayLength(roles);
     std::vector<std::string> role_strings;
@@ -427,7 +442,7 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeFormatChat(JNIEnv * env, jobject,
             plain += "\n";
         }
         if (add_assistant) plain += "assistant: ";
-        return env->NewStringUTF(plain.c_str());
+        return to_jstring(env, plain);
     }
 
     std::vector<char> buffer(total_chars * 2 + 4096 + static_cast<size_t>(count) * 256);
@@ -435,16 +450,16 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeFormatChat(JNIEnv * env, jobject,
                                                add_assistant == JNI_TRUE,
                                                buffer.data(), static_cast<int32_t>(buffer.size()));
     if (needed < 0) {
-        return env->NewStringUTF("");
+        return to_jstring(env, "");
     }
     if (static_cast<size_t>(needed) > buffer.size()) {
         buffer.resize(static_cast<size_t>(needed) + 1024);
         needed = llama_chat_apply_template(tmpl, messages.data(), messages.size(),
                                            add_assistant == JNI_TRUE,
                                            buffer.data(), static_cast<int32_t>(buffer.size()));
-        if (needed < 0) return env->NewStringUTF("");
+        if (needed < 0) return to_jstring(env, "");
     }
-    return env->NewStringUTF(std::string(buffer.data(), static_cast<size_t>(needed)).c_str());
+    return to_jstring(env, std::string(buffer.data(), static_cast<size_t>(needed)));
 }
 
 /**
@@ -461,11 +476,11 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
                                                         jfloat temperature, jfloat top_p,
                                                         jobject sink) {
     Session * session = as_session(handle);
-    if (session == nullptr) return env->NewStringUTF("");
+    if (session == nullptr) return to_jstring(env, "");
 
     bool expected = false;
     if (!session->busy.compare_exchange_strong(expected, true)) {
-        return env->NewStringUTF("");
+        return to_jstring(env, "");
     }
     session->cancel.store(false);
 
@@ -481,14 +496,14 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
     std::vector<llama_token> tokens;
     if (!tokenize(session->vocab, to_string(env, prompt), tokens)) {
         session->busy.store(false);
-        return env->NewStringUTF("");
+        return to_jstring(env, "");
     }
 
     const int32_t room = session->n_ctx - 16;
     if (static_cast<int32_t>(tokens.size()) >= room) {
         session->busy.store(false);
         // Signal "the conversation no longer fits" to the caller.
-        return env->NewStringUTF("\u0001CONTEXT_FULL");
+        return to_jstring(env, "\u0001CONTEXT_FULL");
     }
 
     llama_synchronize(session->ctx);
@@ -511,6 +526,11 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
         llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
         sparams.no_perf = true;
         llama_sampler * chain = llama_sampler_chain_init(sparams);
+        // Penalties come first: a small model that repeats a token drifts into
+        // Chinese characters and then loops on them. 256 tokens of history at
+        // 1.1 breaks the loop without flattening ordinary Korean vocabulary.
+        llama_sampler_chain_add(chain, llama_sampler_init_penalties(
+            llama_vocab_n_tokens(session->vocab), 256, 1.1f, 0.0f, 0.0f));
         llama_sampler_chain_add(chain, llama_sampler_init_top_k(40));
         llama_sampler_chain_add(chain, llama_sampler_init_top_p(top_p > 0.f ? top_p : 0.95f, 1));
         llama_sampler_chain_add(chain,
@@ -518,6 +538,9 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
         llama_sampler_chain_add(chain, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
         std::string scratch;
+        // Bytes of the last token that did not end on a codepoint boundary. They
+        // wait here for the rest of the character instead of becoming '?'.
+        std::string pending;
         bool stopped = false;
         for (int32_t generated = 0; generated < max_tokens; ++generated) {
             if (session->cancel.load()) break;
@@ -530,32 +553,45 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
             if (piece == nullptr) break;
             const size_t piece_len = scratch.size();
             if (piece_len > 0) {
-                output.append(piece, piece_len);
-                if (on_token != nullptr) {
-                    jstring java_piece = env->NewStringUTF(std::string(piece, piece_len).c_str());
-                    jboolean keep_going = env->CallBooleanMethod(sink, on_token, java_piece);
-                    env->DeleteLocalRef(java_piece);
-                    if (env->ExceptionCheck()) {
-                        env->ExceptionClear();
-                        stopped = true;
+                pending.append(piece, piece_len);
+                // A Korean syllable is three bytes and the tokenizer may hand it
+                // over in pieces. Only a prefix that ends on a codepoint boundary
+                // is decoded and streamed; the rest waits for the next token.
+                const size_t complete = coradian::utf8::complete_prefix(pending);
+                if (complete > 0) {
+                    const std::string ready = pending.substr(0, complete);
+                    pending.erase(0, complete);
+                    output.append(ready);
+                    if (on_token != nullptr) {
+                        jstring java_piece = to_jstring(env, ready);
+                        jboolean keep_going = env->CallBooleanMethod(sink, on_token, java_piece);
+                        env->DeleteLocalRef(java_piece);
+                        if (env->ExceptionCheck()) {
+                            env->ExceptionClear();
+                            stopped = true;
+                        }
+                        if (keep_going == JNI_FALSE) stopped = true;
                     }
-                    if (keep_going == JNI_FALSE) stopped = true;
+                    if (stopped) break;
                 }
-                if (stopped) break;
             }
 
             llama_token next = id;
             llama_batch batch = llama_batch_get_one(&next, 1);
             if (llama_decode(session->ctx, batch) != 0) break;
         }
+        // `pending` can only hold the start of a character the model never
+        // finished (a stop token in the middle of a syllable). There is no text
+        // to show for it, so it is dropped rather than shown as a replacement
+        // mark — and `output` is trimmed too, so both sides agree.
         llama_sampler_free(chain);
     }
 
     session->busy.store(false);
     if (!error.empty()) {
-        return env->NewStringUTF(("\u0001" + error).c_str());
+        return to_jstring(env, "\u0001" + error);
     }
-    return env->NewStringUTF(output.c_str());
+    return to_jstring(env, output);
 }
 
 }  // extern "C"

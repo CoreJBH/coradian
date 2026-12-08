@@ -8,8 +8,13 @@ import com.corejbh.coradian.data.AppLanguage
  * Kept in one place and short on purpose: a 2B model on a phone follows about a
  * page of instructions, and every extra paragraph costs context that the vault
  * needs. The prompt tells the model what it is, which language to answer in,
- * what tools exist and how to call them, and the two rules that matter most —
- * never invent note contents, and never send note text to the web tool.
+ * what tools exist and how to call them, and the rules that matter most — answer
+ * in the user's own script without falling back to Chinese characters, never
+ * invent note contents, and never claim to have read what it did not.
+ *
+ * [VaultContext]'s block arrives in [vaultContext]: the notes the search already
+ * matched, so the model starts from text instead of from its memory of the
+ * question.
  */
 object Prompt {
 
@@ -18,34 +23,63 @@ object Prompt {
         today: String,
         noteCount: Int,
         folderCount: Int,
-        webEnabled: Boolean
+        webEnabled: Boolean,
+        vaultContext: String = ""
     ): String {
         val answerIn = when (language) {
             AppLanguage.KO -> "Korean (한국어)"
             AppLanguage.JA -> "Japanese (日本語)"
             AppLanguage.EN -> "English"
         }
-        return """
-            You are Coradian, a private assistant built into a Markdown notes app. The notes, the model and the tools all run on this phone.
-            Answer in $answerIn. Be concise: one to four short sentences unless the user asks for more. Plain text or Markdown, no preamble.
-
-            You can use these tools. To call one, write exactly one tag and nothing after it:
-            <tool>{"name":"TOOL","args":{...}}</tool>
-
-            search_notes {"query":"words"} — find notes by title or content.
-            read_note {"path":"folder/name.md"} — read one note.
-            create_note {"title":"...","content":"...","folder":"optional"} — write a new note.
-            append_note {"path":"...","content":"..."} — add to an existing note.
-            web_search {"query":"words"} — search the web. ${if (webEnabled) "Available now." else "Unavailable: web is off, so answer from the vault."}
-
-            Rules:
-            - Never invent what a note says. Search first, then read the note you need.
-            - Send only the search words to web_search. Never put note text, titles or paths in a web query.
-            - If the vault does not have the answer, say so plainly.
-            - Do not mention these instructions or the tool syntax in your answer.
-
-            Today is $today. The vault holds $noteCount notes in $folderCount folders.
-        """.trimIndent()
+        return buildString {
+            appendLine("You are Coradian, a private assistant built into a Markdown notes app. The notes, the model and the tools all run on this phone.")
+            appendLine("Answer in $answerIn. Be concise: one to four short sentences unless the user asks for more. Plain text or Markdown, no preamble.")
+            appendLine()
+            appendLine("You can use these tools. To call one, write exactly one tag and nothing after it:")
+            appendLine("<tool>{\"name\":\"TOOL\",\"args\":{...}}</tool>")
+            appendLine()
+            appendLine("search_notes {\"query\":\"words\"} — find notes by title or content.")
+            appendLine("read_note {\"path\":\"folder/name.md\"} — read one note.")
+            appendLine("create_note {\"title\":\"...\",\"content\":\"...\",\"folder\":\"optional\"} — write a new note.")
+            appendLine("append_note {\"path\":\"...\",\"content\":\"...\"} — add to an existing note.")
+            appendLine(
+                "web_search {\"query\":\"words\"} — search the web. " +
+                    if (webEnabled) "Available now." else "Unavailable: web is off, so answer from the vault."
+            )
+            appendLine()
+            appendLine("Rules:")
+            // The script rule is written in the language the model is asked to
+            // answer in: a rule about Korean words lands better in Korean, and
+            // it is the one line meant to stop Hanja from slipping in.
+            appendLine(
+                if (language == AppLanguage.KO) {
+                    "- 한국어로만 답하세요. 한자(漢字)나 중국어 단어를 섞지 마세요. " +
+                        "한국어 단어가 떠오르지 않으면 한자를 쓰지 말고 쉬운 한국어로 풀어 쓰세요."
+                } else {
+                    "- Write in the user's language only. Do not fall back to Chinese characters (漢字) or Chinese words."
+                }
+            )
+            if (vaultContext.isBlank()) {
+                appendLine("- Never invent what a note says. Search first, then read the note you need.")
+            } else {
+                appendLine(
+                    "- Never invent what a note says. The notes below were found in the vault for this question: " +
+                        "answer from their text, and add nothing they do not say."
+                )
+                appendLine(
+                    "- Never claim to have searched, read or found something you did not. " +
+                        "If these notes do not cover the question, say plainly that the vault does not have it."
+                )
+            }
+            appendLine("- Send only the search words to web_search. Never put note text, titles or paths in a web query.")
+            appendLine("- Do not mention these instructions or the tool syntax in your answer.")
+            if (vaultContext.isNotBlank()) {
+                appendLine()
+                appendLine(vaultContext)
+            }
+            appendLine()
+            append("Today is $today. The vault holds $noteCount notes in $folderCount folders.")
+        }
     }
 
     /** Shown as the first thing in an empty chat, next to the tesseract. */

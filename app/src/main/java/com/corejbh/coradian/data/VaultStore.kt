@@ -188,15 +188,21 @@ class VaultStore(val root: File) {
 
     // ------------------------------------------------------------------ search
 
-    /** Notes containing every whitespace-separated term of [query], case-insensitively. */
-    fun search(query: String): List<Note> {
-        val terms = query.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
-        if (terms.isEmpty()) return listNotes()
-        return listNotes().filter { note ->
-            val haystack = (note.title + "\n" + note.path + "\n" + note.content).lowercase()
-            terms.all { haystack.contains(it) }
-        }
-    }
+    /**
+     * Notes matching [query], best first.
+     *
+     * The matching itself is [NoteSearch]: whitespace-insensitive, tolerant of
+     * the Korean particle or filler a user types on the end of a word, and
+     * ranked so an exact title beats a word found somewhere in a body. This is
+     * the one search both the `search_notes` tool and the engine's proactive
+     * context go through, so a query that finds a note in one finds it in the
+     * other.
+     */
+    fun search(query: String): List<Note> = rankedSearch(query).map { it.note }
+
+    /** [search], keeping the scores that ordered the result. */
+    fun rankedSearch(query: String, limit: Int = Int.MAX_VALUE): List<NoteHit> =
+        NoteSearch.rank(listNotes(), query, limit)
 
     // ------------------------------------------------------------------ helpers
 

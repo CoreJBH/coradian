@@ -143,6 +143,25 @@ class VaultRepository(context: Context) : NoteVault {
         emptyList()
     }
 
+    /**
+     * [search] with the scores that ordered it, for the engine's proactive
+     * context: the same matcher the `search_notes` tool uses, so what the model
+     * is handed before it answers is what the tool would have found.
+     */
+    fun rankedSearch(query: String, limit: Int = Int.MAX_VALUE): List<NoteHit> = try {
+        store.rankedSearch(query, limit)
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    /** [rankedSearch] over notes already read, so a caller holding a snapshot does not read every file twice. */
+    fun rankedSearch(query: String, notes: List<Note>, limit: Int = Int.MAX_VALUE): List<NoteHit> =
+        try {
+            NoteSearch.rank(notes, query, limit)
+        } catch (_: Exception) {
+            emptyList()
+        }
+
     // ------------------------------------------------------------------ export
 
     fun exportVaultZip(): Pair<File, Int>? = try {

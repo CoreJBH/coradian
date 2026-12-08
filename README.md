@@ -9,7 +9,7 @@ Your notes are <code>.md</code> files you can open with any editor. The model th
 is loaded from a file you choose, runs on the phone's CPU, and never sends a note anywhere.</p>
 
 <p align="center">
-  <img alt="Release v1.1.2" src="https://img.shields.io/badge/release-v1.1.2-00D8EB?style=flat-square">
+  <img alt="Release v1.1.3" src="https://img.shields.io/badge/release-v1.1.3-00D8EB?style=flat-square">
   <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3ddc84?style=flat-square">
   <img alt="arm64-v8a" src="https://img.shields.io/badge/ABI-arm64--v8a-00D8EB?style=flat-square">
   <img alt="Kotlin 2.0.21" src="https://img.shields.io/badge/Kotlin-2.0.21-7f52ff?style=flat-square">
