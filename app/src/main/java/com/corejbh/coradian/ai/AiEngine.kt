@@ -1,0 +1,291 @@
+package com.corejbh.coradian.ai
+
+import android.content.Context
+import com.corejbh.coradian.data.AppLanguage
+import com.corejbh.coradian.data.SettingsStore
+import com.corejbh.coradian.data.VaultRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/** What the UI is told while an answer is being produced. */
+sealed interface AiEvent {
+    /** The model is being read off disk and put into memory. */
+    data object LoadingModel : AiEvent
+
+    /** Visible text arrived. */
+    data class Token(val text: String) : AiEvent
+
+    data class ToolStarted(val tool: String) : AiEvent
+
+    data class ToolFinished(val tool: String, val ok: Boolean, val notePath: String? = null) : AiEvent
+
+    data class NoteChanged(val path: String) : AiEvent
+
+    data class Done(val text: String, val elapsedMillis: Long, val tools: List<String>) : AiEvent
+
+    data class Failed(val reason: Reason) : AiEvent
+
+    data object Unloaded : AiEvent
+
+    enum class Reason { ENGINE_MISSING, MODEL_MISSING, MODEL_LOAD_FAILED, CONTEXT_FULL, GENERATION_FAILED }
+}
+
+/** One turn of a conversation, as the model sees it. */
+data class AiMessage(val role: String, val content: String)
+
+/**
+ * The on-device agent.
+ *
+ * Ownership is deliberately narrow. The model handle lives here and nowhere
+ * else: [load] is called the first time a question needs it, [unload] frees it,
+ * and between those moments the app holds no model memory at all. A generation
+ * runs on the io dispatcher, one at a time ([generationLock]), and every tool
+ * call goes through [AgentTools], so the only effects an answer can have are
+ * the five tools' effects on the vault.
+ *
+ * The loop mirrors what a hosted agent does, with a phone-sized budget: format
+ * the conversation with the model's own chat template, stream a turn, and if
+ * the turn ends in a tool tag, run the tool and continue — at most
+ * [MAX_TOOL_ROUNDS] times before answering with whatever is there.
+ */
+class AiEngine(
+    private val context: Context,
+    private val vault: VaultRepository,
+    private val settings: SettingsStore,
+    private val models: ModelStore
+) {
+
+    private val loadLock = Mutex()
+    private val generationLock = Mutex()
+    private var handle: Long = 0L
+    private var loadedPath: String? = null
+
+    @Volatile
+    private var cancelled = false
+
+    fun isLoaded(): Boolean = handle != 0L
+
+    fun loadedModelName(): String? = loadedPath?.let { File(it).name }
+
+    /** Frees the model immediately. Calls are safe while idle. */
+    fun unload() {
+        cancelled = true
+        if (handle != 0L) {
+            LlamaBridge.free(handle)
+            handle = 0L
+            loadedPath = null
+        }
+    }
+
+    fun cancel() {
+        cancelled = true
+        if (handle != 0L) LlamaBridge.cancel(handle)
+    }
+
+    /**
+     * Loads the active model if it is not loaded yet.
+     *
+     * @return null on success, or the reason it could not be loaded.
+     */
+    suspend fun load(): AiEvent.Reason? = loadLock.withLock {
+        if (handle != 0L) return null
+        if (!LlamaBridge.available()) return AiEvent.Reason.ENGINE_MISSING
+        val file = models.file(settings.llamaModel) ?: models.firstModel()
+            ?: return AiEvent.Reason.MODEL_MISSING
+        val threads = (Runtime.getRuntime().availableProcessors() - 1).coerceIn(2, 6)
+        val newHandle = withContext(Dispatchers.IO) {
+            LlamaBridge.load(file.absolutePath, CONTEXT_SIZE, threads, 512)
+        }
+        if (newHandle == 0L) return AiEvent.Reason.MODEL_LOAD_FAILED
+        handle = newHandle
+        loadedPath = file.absolutePath
+        if (settings.llamaModel != file.name) settings.llamaModel = file.name
+        cancelled = false
+        null
+    }
+
+    /**
+     * Answers [history] (the last message being the user's) by streaming events.
+     *
+     * @param history alternating user/assistant messages, already trimmed by the
+     *   caller to what it wants to show; this method trims further to fit the
+     *   context and never mutates the list.
+     */
+    suspend fun answer(
+        history: List<AiMessage>,
+        language: AppLanguage,
+        webEnabled: Boolean,
+        onEvent: (AiEvent) -> Unit
+    ) = generationLock.withLock {
+        cancelled = false
+        val loadFailure = load()
+        if (loadFailure != null) {
+            onEvent(AiEvent.Failed(loadFailure))
+            return@withLock
+        }
+        onEvent(AiEvent.LoadingModel)
+
+        val activeHandle = handle
+        if (activeHandle == 0L) {
+            onEvent(AiEvent.Failed(AiEvent.Reason.GENERATION_FAILED))
+            return@withLock
+        }
+
+        val tools = AgentTools(vault, webEnabled = { webEnabled })
+        val snapshot = vault.snapshot()
+        val system = Prompt.system(
+            language = language,
+            today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()),
+            noteCount = snapshot.notes.size,
+            folderCount = snapshot.folders.size,
+            webEnabled = webEnabled
+        )
+        val conversation = ArrayList<AiMessage>()
+        conversation += AiMessage("system", system)
+        conversation += history.filter { it.role == "user" || it.role == "assistant" }
+
+        val usedTools = ArrayList<String>()
+        val startedAt = System.currentTimeMillis()
+        var final = ""
+
+        withContext(Dispatchers.IO) {
+            repeat(MAX_TOOL_ROUNDS + 1) { round ->
+                if (cancelled) return@withContext
+                val fitted = fitConversation(activeHandle, conversation, reservedTokens = MAX_NEW_TOKENS)
+                val prompt = LlamaBridge.formatChat(
+                    activeHandle,
+                    fitted.map { it.role to it.content },
+                    addAssistant = true
+                )
+                if (prompt.isBlank()) {
+                    onEvent(AiEvent.Failed(AiEvent.Reason.GENERATION_FAILED))
+                    return@withContext
+                }
+
+                val gate = TagStreamFilter()
+                val raw = StringBuilder()
+                val streamed = StringBuilder()
+                val sink = object : LlamaBridge.TokenSink {
+                    override fun onToken(piece: String): Boolean {
+                        if (cancelled) return false
+                        raw.append(piece)
+                        val visible = gate.push(piece)
+                        if (visible.isNotEmpty()) {
+                            streamed.append(visible)
+                            onEvent(AiEvent.Token(visible))
+                        }
+                        return !gate.complete
+                    }
+                }
+
+                val result = LlamaBridge.generate(
+                    activeHandle, prompt, MAX_NEW_TOKENS, TEMPERATURE, TOP_P, sink
+                )
+                val tail = gate.flush()
+                if (tail.isNotEmpty()) {
+                    streamed.append(tail)
+                    onEvent(AiEvent.Token(tail))
+                }
+
+                if (cancelled) return@withContext
+                when (result) {
+                    LlamaBridge.CONTEXT_FULL -> {
+                        onEvent(AiEvent.Failed(AiEvent.Reason.CONTEXT_FULL))
+                        return@withContext
+                    }
+                    LlamaBridge.DECODE_FAILED -> {
+                        onEvent(AiEvent.Failed(AiEvent.Reason.GENERATION_FAILED))
+                        return@withContext
+                    }
+                }
+
+                val text = raw.toString()
+                val call = ToolCallParser.parse(text)
+                val visibleText = ToolCallParser.textBeforeTool(text).trim()
+
+                if (call == null) {
+                    final = visibleText
+                    val leftoverCall = text.contains(ToolCallParser.OPEN)
+                    if (leftoverCall) {
+                        // Malformed call: tell the model what was wrong and let
+                        // it try once more without it becoming a dead end.
+                        if (round < MAX_TOOL_ROUNDS) {
+                            conversation += AiMessage("assistant", text)
+                            conversation += AiMessage(
+                                "user",
+                                "That tool call was not valid. Use exactly <tool>{\"name\":\"...\",\"args\":{...}}</tool>, or answer directly."
+                            )
+                            return@repeat
+                        }
+                    }
+                    return@withContext
+                }
+
+                usedTools += call.name
+                onEvent(AiEvent.ToolStarted(call.name))
+                val toolResult = tools.execute(call)
+                onEvent(
+                    AiEvent.ToolFinished(
+                        call.name,
+                        toolResult.ok,
+                        toolResult.createdNote ?: toolResult.openedNote
+                    )
+                )
+                (toolResult.createdNote ?: toolResult.openedNote)?.let { onEvent(AiEvent.NoteChanged(it)) }
+
+                if (visibleText.isNotEmpty() && streamed.isBlank()) onEvent(AiEvent.Token(visibleText))
+                conversation += AiMessage("assistant", text)
+                conversation += AiMessage("tool", toolResult.text)
+                final = visibleText
+            }
+        }
+
+        if (cancelled) {
+            onEvent(AiEvent.Done(final, System.currentTimeMillis() - startedAt, usedTools))
+            return@withLock
+        }
+        onEvent(AiEvent.Done(final, System.currentTimeMillis() - startedAt, usedTools))
+    }
+
+    /**
+     * Drops the oldest turns until the prompt fits, keeping the system message
+     * and the newest exchange. A model with a 4k context and a long chat would
+     * otherwise fail in the middle of an answer.
+     */
+    fun fitConversation(handle: Long, conversation: List<AiMessage>, reservedTokens: Int): List<AiMessage> {
+        if (conversation.isEmpty()) return conversation
+        val limit = (LlamaBridge.contextSize(handle) - reservedTokens - 16).coerceAtLeast(512)
+        var working = conversation
+        var prompt = renderForCounting(handle, working)
+        var tokens = LlamaBridge.countTokens(handle, prompt)
+        var attempts = 0
+        while (tokens > limit && working.size > 2 && attempts < 40) {
+            val system = working.first()
+            val rest = working.drop(1)
+            // Drop from the front, but keep the newest two turns.
+            val dropCount = if (rest.size > 2) 1 else break
+            working = listOf(system) + rest.drop(dropCount)
+            prompt = renderForCounting(handle, working)
+            tokens = LlamaBridge.countTokens(handle, prompt)
+            attempts++
+        }
+        return working
+    }
+
+    private fun renderForCounting(handle: Long, messages: List<AiMessage>): String =
+        messages.joinToString("\n") { "${it.role}: ${it.content}" }
+
+    companion object {
+        const val CONTEXT_SIZE = 4096
+        const val MAX_NEW_TOKENS = 512
+        const val MAX_TOOL_ROUNDS = 3
+        const val TEMPERATURE = 0.6f
+        const val TOP_P = 0.95f
+    }
+}

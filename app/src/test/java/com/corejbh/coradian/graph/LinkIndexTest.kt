@@ -9,7 +9,7 @@ class LinkIndexTest {
 
     private fun note(title: String, content: String, fileName: String? = null): Note =
         Note(
-            fileName = fileName ?: title.replace(' ', '-') + ".md",
+            path = fileName ?: title.replace(' ', '-') + ".md",
             title = title,
             content = "# $title\n\n$content",
             modifiedAt = 0,

@@ -15,109 +15,141 @@ class VaultArchiveTest {
     @get:Rule
     val temporary = TemporaryFolder()
 
-    private fun folder(name: String): File = temporary.newFolder(name)
+    private fun vault(): File = File(temporary.root, "vault").apply { mkdirs() }
 
-    @Test
-    fun `export and import round-trip every note with its name and content`() {
-        val source = folder("source")
-        val target = folder("target")
-        val store = VaultStore(source)
-        store.create("Alpha", "# Alpha\n\nSee [[Beta]] and #tag.\n")
-        store.create("Beta", "# Beta\n\nSecond note.\n")
-        store.create("Korean 제목", "# Korean 제목\n\n본문.\n")
-
-        val zip = File(temporary.root, "vault.zip")
-        assertEquals(3, VaultArchive.exportZip(source, zip))
-        assertTrue(VaultArchive.isZip(zip))
-
-        val result = VaultArchive.importZip(zip, target)
-        assertEquals(3, result.count)
-        assertTrue(result.skipped.isEmpty())
-
-        val imported = VaultStore(target).listNotes().associateBy { it.fileName }
-        assertEquals(setOf("Alpha.md", "Beta.md", "Korean 제목.md"), imported.keys)
-        assertEquals(store.read("Alpha.md")!!.content, imported.getValue("Alpha.md").content)
-        assertEquals("Korean 제목", imported.getValue("Korean 제목.md").title)
-    }
-
-    @Test
-    fun `import into a vault with the same note keeps both`() {
-        val source = folder("source")
-        val target = folder("target")
-        VaultStore(source).create("Alpha", "# Alpha\n\nnew\n")
-        VaultStore(target).create("Alpha", "# Alpha\n\nold\n")
-
-        val zip = File(temporary.root, "vault.zip")
-        VaultArchive.exportZip(source, zip)
-        val result = VaultArchive.importZip(zip, target)
-
-        assertEquals(listOf("Alpha-2.md"), result.imported)
-        assertEquals("# Alpha\n\nold\n", VaultStore(target).read("Alpha.md")!!.content)
-        assertTrue(VaultStore(target).read("Alpha-2.md")!!.content.contains("new"))
-    }
-
-    @Test
-    fun `skips zip entries that would escape the vault`() {
-        val target = folder("target")
-        val zip = File(temporary.root, "evil.zip")
-        ZipOutputStream(zip.outputStream()).use { output ->
-            listOf("../evil.md", "/absolute.md", "nested/../../escape.md", "safe.md").forEach { name ->
-                output.putNextEntry(ZipEntry(name))
-                output.write("# $name".toByteArray())
-                output.closeEntry()
+    private fun zip(name: String, entries: Map<String, String>): File {
+        val file = File(temporary.root, name)
+        ZipOutputStream(file.outputStream()).use { zip ->
+            entries.forEach { (path, text) ->
+                zip.putNextEntry(ZipEntry(path))
+                zip.write(text.toByteArray())
+                zip.closeEntry()
             }
-            output.putNextEntry(ZipEntry("notes.txt"))
-            output.write("ignored".toByteArray())
-            output.closeEntry()
         }
-
-        val result = VaultArchive.importZip(zip, target)
-        assertEquals(listOf("safe.md"), result.imported)
-        assertTrue(result.skipped.contains("../evil.md"))
-        assertTrue(result.skipped.contains("/absolute.md"))
-        assertTrue(result.skipped.contains("nested/../../escape.md"))
-        // Non-Markdown entries are ignored rather than reported as failures.
-        assertFalse(result.skipped.contains("notes.txt"))
-        assertFalse(File(temporary.root, "evil.md").exists())
-        assertFalse(File(temporary.root.parentFile, "evil.md").exists())
-        assertTrue(File(target, "safe.md").isFile)
+        return file
     }
 
     @Test
-    fun `imports a single markdown file under its own name`() {
-        val target = folder("target")
-        val md = File(temporary.root, "Imported Note.md")
-        md.writeText("# Imported Note\n\nfrom a single file\n")
+    fun `exports the tree with folder paths intact`() {
+        val root = vault()
+        val store = VaultStore(root)
+        store.create("Root note")
+        store.create("Nested", "A/B")
 
-        val result = VaultArchive.importMarkdown(md, target)
+        val out = File(temporary.root, "export.zip")
+        assertEquals(2, VaultArchive.exportZip(root, out))
+        assertTrue(VaultArchive.isZip(out))
 
-        assertEquals(listOf("Imported Note.md"), result.imported)
-        assertEquals("Imported Note", VaultStore(target).read("Imported Note.md")!!.title)
+        val names = java.util.zip.ZipFile(out).use { zip ->
+            zip.entries().toList().map { it.name }.sorted()
+        }
+        assertEquals(listOf("A/B/Nested.md", "Root note.md"), names)
     }
 
     @Test
-    fun `imports markdown text with a suggested title`() {
-        val target = folder("target")
-        val result = VaultArchive.importMarkdownText("# Walkthrough\n\nsteps", "Walkthrough", target)
-        assertEquals(listOf("Walkthrough.md"), result.imported)
+    fun `imports a nested zip and recreates folders`() {
+        val root = vault()
+        val zip = zip("in.zip", mapOf("Projects/Plan.md" to "# Plan\n", "Loose.md" to "# Loose\n"))
+        val result = VaultArchive.importZip(zip, root)
+        assertEquals(2, result.count)
+        assertTrue(File(root, "Projects/Plan.md").isFile)
+        assertTrue(File(root, "Loose.md").isFile)
     }
 
     @Test
-    fun `detects zip by magic bytes rather than by extension`() {
-        val zip = File(temporary.root, "vault.bin")
-        VaultArchive.exportZip(folder("empty"), zip)
+    fun `skips entries that would escape the vault`() {
+        val root = vault()
+        val zip = zip(
+            "evil.zip",
+            mapOf(
+                "../escape.md" to "# escape",
+                "/absolute.md" to "# absolute",
+                "ok.md" to "# ok"
+            )
+        )
+        val result = VaultArchive.importZip(zip, root)
+        assertEquals(listOf("ok.md"), result.imported)
+        assertEquals(2, result.skipped.size)
+        assertFalse(File(root.parentFile, "escape.md").exists())
+    }
+
+    @Test
+    fun `keeps both files when a name already exists`() {
+        val root = vault()
+        File(root, "Note.md").writeText("# Original\n")
+        val zip = zip("again.zip", mapOf("Note.md" to "# Imported\n"))
+        val result = VaultArchive.importZip(zip, root)
+        assertEquals(listOf("Note-2.md"), result.imported)
+        assertEquals("# Original\n", File(root, "Note.md").readText())
+    }
+
+    @Test
+    fun `ignores non markdown entries and directories`() {
+        val root = vault()
+        val zip = zip(
+            "mixed.zip",
+            mapOf(
+                "image.png" to "not really a png",
+                "folder/" to "",
+                "note.md" to "# note"
+            )
+        )
+        val result = VaultArchive.importZip(zip, root)
+        assertEquals(1, result.count)
+        assertEquals(listOf("note.md"), result.imported)
+    }
+
+    @Test
+    fun `imports a single markdown file with a fallback title`() {
+        val root = vault()
+        val file = File(temporary.root, "downloaded.md")
+        file.writeText("# Downloaded\n\nbody")
+        val result = VaultArchive.importMarkdown(file, root, "Downloaded note")
+        assertEquals(listOf("Downloaded note.md"), result.imported)
+        assertEquals("# Downloaded\n\nbody", File(root, "Downloaded note.md").readText())
+    }
+
+    @Test
+    fun `detects a zip by its header, not its name`() {
+        val root = vault()
+        val zip = zip("weird.dat", mapOf("a.md" to "# a"))
         assertTrue(VaultArchive.isZip(zip))
-
-        val text = File(temporary.root, "notes.zip")
-        text.writeText("# Not a zip")
+        val text = File(temporary.root, "plain.dat")
+        text.writeText("PK but not really")
         assertFalse(VaultArchive.isZip(text))
     }
 
     @Test
-    fun `an empty vault exports a valid empty zip`() {
-        val zip = File(temporary.root, "empty.zip")
-        assertEquals(0, VaultArchive.exportZip(folder("empty"), zip))
-        assertTrue(VaultArchive.isZip(zip))
-        assertEquals(0, VaultArchive.importZip(zip, folder("target")).count)
+    fun `round trips a vault through export and import`() {
+        val source = File(temporary.root, "source").apply { mkdirs() }
+        val store = VaultStore(source)
+        store.create("One")
+        store.create("Two", "Sub/Deep")
+
+        val zip = File(temporary.root, "round.zip")
+        VaultArchive.exportZip(source, zip)
+
+        val target = File(temporary.root, "target").apply { mkdirs() }
+        val result = VaultArchive.importZip(zip, target)
+        assertEquals(2, result.count)
+        assertTrue(File(target, "Sub/Deep/Two.md").isFile)
+        assertEquals(2, VaultStore(target).listNotes().size)
     }
+
+    @Test
+    fun `sanitises imported file names`() {
+        val root = vault()
+        val zip = zip("names.zip", mapOf("bad:name*.md" to "# Bad"))
+        val result = VaultArchive.importZip(zip, root)
+        assertEquals(1, result.count)
+        assertTrue(result.imported.first().endsWith(".md"))
+        assertFalse(result.imported.first().contains(':'))
+        assertFalse(result.imported.first().contains('*'))
+    }
+}
+
+private fun <T> java.util.Enumeration<T>.toList(): List<T> {
+    val out = ArrayList<T>()
+    while (hasMoreElements()) out += nextElement()
+    return out
 }

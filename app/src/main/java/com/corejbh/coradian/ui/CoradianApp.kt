@@ -1,5 +1,6 @@
 package com.corejbh.coradian.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -32,42 +33,60 @@ import com.corejbh.coradian.ui.theme.Ink
 import kotlinx.coroutines.delay
 
 /**
- * Navigation and the pieces that need an Activity: the document picker for
- * imports, the share sheet for exports, and the one snackbar the whole app uses.
+ * Navigation and the pieces that need an Activity: the document pickers, the
+ * share sheet, and the one snackbar the whole app uses.
  *
- * Routes are three strings rather than a navigation library — vault, graph, or
- * one note — because that is the entire depth of the app.
+ * Routes are five strings — home, one note, graph, settings, model shop —
+ * because that is the whole depth of the app. The drawer is not a route: it
+ * slides over the home screen and closes when something inside it is chosen.
  */
 @Composable
-fun CoradianApp(viewModel: VaultViewModel = viewModel()) {
+fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     var splashVisible by remember { mutableStateOf(true) }
-    var route by rememberSaveable { mutableStateOf("vault") }
-    var noteFile by rememberSaveable { mutableStateOf<String?>(null) }
-    var filterTag by rememberSaveable { mutableStateOf<String?>(null) }
-    var localMessage by remember { mutableStateOf<String?>(null) }
+    var route by rememberSaveable { mutableStateOf("home") }
+    var notePath by rememberSaveable { mutableStateOf<String?>(null) }
+    var drawerOpen by rememberSaveable { mutableStateOf(false) }
+
+    var promptNewNote by remember { mutableStateOf<String?>(null) }
+    var promptNewNoteActive by remember { mutableStateOf(false) }
+    var promptNewFolder by remember { mutableStateOf<String?>(null) }
+    var promptNewFolderActive by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    var deleteTarget by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    var moveTarget by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+
+    val strings = state.strings
 
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.importFrom(uri)
     }
+    val attachLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.attachDocument(uri)
+    }
+    val voiceLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.transcribeVoice(uri)
+    }
+    val modelLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.importModel(uri)
+    }
 
     LaunchedEffect(state.message) {
-        val message = state.message
-        if (message != null) {
-            localMessage = message
+        if (state.message != null) {
+            delay(2600)
             viewModel.consumeMessage()
         }
     }
-    LaunchedEffect(localMessage) {
-        if (localMessage != null) {
-            delay(2800)
-            localMessage = null
-        }
-    }
 
-    val activeNote = noteFile?.let { file -> state.notes.firstOrNull { it.fileName == file } }
+    val activeNote = notePath?.let { path -> state.notes.firstOrNull { it.path == path } }
+
+    BackHandler(enabled = drawerOpen) { drawerOpen = false }
+    BackHandler(enabled = !drawerOpen && route != "home") {
+        route = "home"
+        notePath = null
+    }
 
     Box(Modifier.fillMaxSize().background(Ink.Night)) {
         Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
@@ -76,122 +95,258 @@ fun CoradianApp(viewModel: VaultViewModel = viewModel()) {
                 "graph" -> GraphScreen(
                     notes = state.notes,
                     index = state.index,
-                    onBack = { route = "vault" },
+                    strings = strings,
+                    onBack = { route = "home" },
                     onOpenNote = { note ->
-                        noteFile = note.fileName
+                        notePath = note.path
                         route = "note"
+                    }
+                )
+
+                "settings" -> SettingsScreen(
+                    state = state,
+                    onBack = { route = "home" },
+                    onSetLanguage = viewModel::setLanguage,
+                    onToggleAi = viewModel::setAiEnabled,
+                    onToggleWeb = viewModel::setWebEnabled,
+                    onOpenShop = { route = "models" },
+                    onUnload = viewModel::unloadModel,
+                    onTranscribe = { voiceLauncher.launch(arrayOf("audio/*")) },
+                    onSetWhisperLanguage = viewModel::setWhisperLanguage
+                )
+
+                "models" -> ModelShopScreen(
+                    state = state,
+                    onBack = { route = "settings" },
+                    onRefresh = viewModel::loadShop,
+                    onDownload = viewModel::downloadModel,
+                    onImport = { modelLauncher.launch(arrayOf("*/*")) },
+                    onDelete = viewModel::deleteModel,
+                    onSelect = { name ->
+                        viewModel.selectModel(name)
+                        viewModel.message(strings.installed + ": " + name)
                     }
                 )
 
                 "note" -> {
                     val note = activeNote
                     if (note == null) {
-                        LaunchedEffect(noteFile) {
-                            route = "vault"
-                            noteFile = null
+                        LaunchedEffect(notePath) {
+                            route = "home"
+                            notePath = null
                         }
                     } else {
                         NoteScreen(
                             note = note,
                             state = state,
                             onBack = {
-                                noteFile = null
-                                route = "vault"
+                                notePath = null
+                                route = "home"
                             },
-                            onOpenNote = { target ->
-                                noteFile = target.fileName
+                            onOpenNote = { path ->
+                                notePath = path
                                 route = "note"
                             },
-                            onOpenTag = { tag ->
-                                filterTag = tag
-                                noteFile = null
-                                route = "vault"
-                            },
-                            onSave = { content, done ->
-                                viewModel.saveNote(note.fileName, content) { done() }
-                            },
-                            onRename = { newTitle ->
-                                viewModel.renameNote(note.fileName, newTitle) { renamed ->
-                                    if (renamed != null) noteFile = renamed.fileName
-                                }
-                            },
-                            onDelete = {
-                                viewModel.deleteNote(note.fileName) {
-                                    noteFile = null
-                                    route = "vault"
-                                }
-                            },
-                            onShare = { share ->
-                                viewModel.prepareNoteShare(share) { file ->
-                                    shareFile(context, file, "text/markdown", "Share note")
+                            onSave = { content -> viewModel.saveNote(note.path, content) },
+                            onRename = { renameTarget = note.path to false },
+                            onDelete = { deleteTarget = note.path to false },
+                            onMove = { moveTarget = note.path to false },
+                            onShare = {
+                                viewModel.noteShareFile(note) { file ->
+                                    shareFile(context, file, "text/markdown", strings.share)
                                 }
                             },
                             onCreateLinked = { title ->
-                                viewModel.createNote(title) { created ->
-                                    noteFile = created.fileName
-                                    route = "note"
+                                viewModel.createNote(title, null) { created ->
+                                    if (created != null) {
+                                        notePath = created.path
+                                        route = "note"
+                                    }
                                 }
-                            },
-                            onMessage = { localMessage = it }
+                            }
                         )
                     }
                 }
 
-                else -> VaultScreen(
+                else -> HomeScreen(
                     state = state,
-                    filterTag = filterTag,
-                    onFilterTag = { filterTag = it },
+                    onOpenDrawer = { drawerOpen = true },
+                    onNewNote = { promptNewNoteActive = true },
+                    onOpenSettings = { route = "settings" },
+                    onOpenGraph = { route = "graph" },
                     onOpenNote = { note ->
-                        noteFile = note.fileName
+                        notePath = note.path
                         route = "note"
                     },
-                    onOpenGraph = { route = "graph" },
-                    onCreate = { title ->
-                        viewModel.createNote(title) { created ->
-                            noteFile = created.fileName
-                            route = "note"
-                        }
-                    },
+                    onSend = viewModel::send,
+                    onAttach = { attachLauncher.launch(arrayOf("*/*")) },
+                    onVoice = { voiceLauncher.launch(arrayOf("audio/*")) },
+                    onToggleWeb = { viewModel.setWebEnabled(!state.webEnabled) },
+                    onStop = viewModel::stopAnswering,
+                    onNewChat = viewModel::newChat,
                     onImport = {
                         importLauncher.launch(
-                            arrayOf(
-                                "application/zip",
-                                "text/markdown",
-                                "text/x-markdown",
-                                "text/plain",
-                                "application/octet-stream"
-                            )
+                            arrayOf("application/zip", "text/markdown", "text/plain", "application/octet-stream")
                         )
                     },
                     onExport = {
                         viewModel.exportVault { file, count ->
-                            if (count == 0) {
-                                localMessage = "The vault is empty"
-                            } else {
-                                shareFile(context, file, "application/zip", "Export vault")
-                            }
+                            if (count == 0) viewModel.message(strings.nothingImported)
+                            else shareFile(context, file, "application/zip", strings.exportVault)
                         }
                     }
                 )
             }
+
+            VaultDrawer(
+                open = drawerOpen,
+                state = state,
+                onClose = { drawerOpen = false },
+                onOpenNote = { note ->
+                    drawerOpen = false
+                    notePath = note.path
+                    route = "note"
+                },
+                onCreateNote = { folder ->
+                    promptNewNote = folder
+                    promptNewNoteActive = true
+                },
+                onCreateFolder = { parent ->
+                    promptNewFolder = parent
+                    promptNewFolderActive = true
+                },
+                onRename = { path, isFolder -> renameTarget = path to isFolder },
+                onMove = { path, isFolder -> moveTarget = path to isFolder },
+                onDelete = { path, isFolder -> deleteTarget = path to isFolder },
+                onOpenGraph = { drawerOpen = false; route = "graph" },
+                onOpenSettings = { drawerOpen = false; route = "settings" },
+                onToggleAi = { viewModel.setAiEnabled(!state.aiEnabled) },
+                onImport = {
+                    drawerOpen = false
+                    importLauncher.launch(
+                        arrayOf("application/zip", "text/markdown", "text/plain", "application/octet-stream")
+                    )
+                },
+                onExport = {
+                    drawerOpen = false
+                    viewModel.exportVault { file, count ->
+                        if (count == 0) viewModel.message(strings.nothingImported)
+                        else shareFile(context, file, "application/zip", strings.exportVault)
+                    }
+                }
+            )
         }
 
         AnimatedVisibility(
             visible = splashVisible,
             enter = EnterTransition.None,
-            exit = fadeOut(animationSpec = tween(320))
+            exit = fadeOut(animationSpec = tween(260))
         ) {
             SplashScreen(onFinished = { splashVisible = false })
         }
 
-        localMessage?.let { message ->
+        state.message?.let { message ->
             MessageBanner(
                 message = message,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .windowInsetsPadding(WindowInsets.safeDrawing)
-                    .padding(start = 16.dp, end = 16.dp, bottom = 92.dp)
+                    .padding(start = 16.dp, end = 16.dp, bottom = 88.dp)
             )
         }
+    }
+
+    // ---- dialogs ------------------------------------------------------------
+
+    if (promptNewNoteActive) {
+        TextPromptDialog(
+            title = strings.newNote,
+            hint = strings.title,
+            confirmLabel = strings.create,
+            onDismiss = { promptNewNoteActive = false },
+            onConfirm = { title ->
+                promptNewNoteActive = false
+                viewModel.createNote(title, promptNewNote) { created ->
+                    if (created != null) {
+                        drawerOpen = false
+                        notePath = created.path
+                        route = "note"
+                    }
+                }
+            }
+        )
+    }
+
+    if (promptNewFolderActive) {
+        TextPromptDialog(
+            title = strings.newFolder,
+            hint = strings.folderName,
+            confirmLabel = strings.create,
+            onDismiss = { promptNewFolderActive = false },
+            onConfirm = { name ->
+                promptNewFolderActive = false
+                val parent = promptNewFolder.orEmpty()
+                val path = if (parent.isEmpty()) name else "$parent/$name"
+                viewModel.createFolder(path)
+                drawerOpen = true
+            }
+        )
+    }
+
+    renameTarget?.let { (path, isFolder) ->
+        val current = if (isFolder) path.substringAfterLast('/') else {
+            state.notes.firstOrNull { it.path == path }?.title ?: path.substringAfterLast('/')
+        }
+        TextPromptDialog(
+            title = strings.rename,
+            initial = current,
+            hint = if (isFolder) strings.folderName else strings.title,
+            confirmLabel = strings.rename,
+            onDismiss = { renameTarget = null },
+            onConfirm = { name ->
+                renameTarget = null
+                if (isFolder) viewModel.renameFolder(path, name) else viewModel.renameNote(path, name)
+            }
+        )
+    }
+
+    moveTarget?.let { (path, isFolder) ->
+        val folder = if (isFolder) path.substringBeforeLast('/', "") else {
+            state.notes.firstOrNull { it.path == path }?.folder.orEmpty()
+        }
+        MoveDialog(
+            title = strings.moveTo,
+            folders = state.folders,
+            rootLabel = strings.rootFolder,
+            cancelLabel = strings.cancel,
+            currentFolder = folder,
+            onDismiss = { moveTarget = null },
+            onPick = { target ->
+                moveTarget = null
+                if (isFolder) viewModel.moveFolder(path, target) else viewModel.moveNote(path, target)
+            }
+        )
+    }
+
+    deleteTarget?.let { (path, isFolder) ->
+        ConfirmDialog(
+            title = if (isFolder) strings.deleteFolderTitle else strings.deleteNoteTitle,
+            body = if (isFolder) strings.deleteFolderBody else strings.deleteNoteBody,
+            confirmLabel = strings.delete,
+            onDismiss = { deleteTarget = null },
+            onConfirm = {
+                deleteTarget = null
+                if (isFolder) {
+                    viewModel.deleteFolder(path)
+                } else {
+                    viewModel.deleteNote(path) {
+                        if (notePath == path) {
+                            notePath = null
+                            route = "home"
+                        }
+                    }
+                }
+            }
+        )
     }
 }

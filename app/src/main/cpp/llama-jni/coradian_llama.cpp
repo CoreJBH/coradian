@@ -1,0 +1,348 @@
+// JNI bridge to llama.cpp for Coradian's on-device agent.
+//
+// The Kotlin side owns all policy — which model is loaded, what the prompt
+// looks like, which tools exist, when to unload. This file does exactly four
+// things: load a GGUF, apply the model's own chat template, run a token loop
+// that streams pieces back to Kotlin, and free everything. No prompt text and
+// no generated text is ever written to a file or a log here.
+
+#include <jni.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <unistd.h>
+
+#include "llama.h"
+
+namespace {
+
+std::string to_string(JNIEnv * env, jstring value) {
+    if (value == nullptr) return {};
+    const char * chars = env->GetStringUTFChars(value, nullptr);
+    if (chars == nullptr) return {};
+    std::string out(chars);
+    env->ReleaseStringUTFChars(value, chars);
+    return out;
+}
+
+struct Session {
+    llama_model * model = nullptr;
+    llama_context * ctx = nullptr;
+    const llama_vocab * vocab = nullptr;
+    std::atomic<bool> cancel{false};
+    std::atomic<bool> busy{false};
+    int32_t n_ctx = 0;
+};
+
+Session * as_session(jlong handle) {
+    return reinterpret_cast<Session *>(static_cast<intptr_t>(handle));
+}
+
+// Tokenizes into `out`; returns false when the prompt does not fit.
+bool tokenize(const llama_vocab * vocab, const std::string & text, std::vector<llama_token> & out) {
+    int32_t needed = llama_tokenize(vocab, text.c_str(), static_cast<int32_t>(text.size()),
+                                    nullptr, 0, true, true);
+    if (needed == INT32_MIN) return false;
+    if (needed < 0) needed = -needed;
+    if (needed <= 0) return true;
+    out.resize(static_cast<size_t>(needed) + 8);
+    int32_t written = llama_tokenize(vocab, text.c_str(), static_cast<int32_t>(text.size()),
+                                     out.data(), static_cast<int32_t>(out.size()), true, true);
+    if (written < 0) return false;
+    out.resize(static_cast<size_t>(written));
+    return true;
+}
+
+const char * piece_of(const llama_vocab * vocab, llama_token token, std::string & scratch) {
+    scratch.resize(64);
+    int32_t written = llama_token_to_piece(vocab, token, scratch.data(),
+                                          static_cast<int32_t>(scratch.size()), 0, false);
+    if (written < 0) {
+        // The piece needs more room than the scratch buffer: ask again with the
+        // reported size (-written bytes).
+        scratch.resize(static_cast<size_t>(-written) + 8);
+        written = llama_token_to_piece(vocab, token, scratch.data(),
+                                       static_cast<int32_t>(scratch.size()), 0, false);
+        if (written < 0) {
+            scratch.clear();
+            return nullptr;
+        }
+    }
+    scratch.resize(static_cast<size_t>(written));
+    return scratch.data();
+}
+
+}  // namespace
+
+extern "C" {
+
+JNIEXPORT void JNICALL
+Java_com_corejbh_coradian_ai_LlamaBridge_nativeBackendInit(JNIEnv *, jobject) {
+    llama_backend_init();
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstring path,
+                                                    jint n_ctx, jint n_threads, jint n_batch) {
+    const std::string model_path = to_string(env, path);
+    if (model_path.empty()) return 0;
+
+    llama_backend_init();
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0;
+    mparams.use_mmap = true;
+    mparams.use_mlock = false;
+    mparams.check_tensors = false;
+
+    llama_model * model = llama_model_load_from_file(model_path.c_str(), mparams);
+    if (model == nullptr) return 0;
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = static_cast<uint32_t>(n_ctx > 0 ? n_ctx : 4096);
+    cparams.n_batch = static_cast<uint32_t>(n_batch > 0 ? n_batch : 512);
+    cparams.n_ubatch = static_cast<uint32_t>(n_batch > 0 ? n_batch : 512);
+    cparams.n_threads = n_threads > 0 ? n_threads : 4;
+    cparams.n_threads_batch = n_threads > 0 ? n_threads : 4;
+    cparams.embeddings = false;
+    cparams.offload_kqv = false;
+    cparams.flash_attn = false;
+    cparams.no_perf = true;
+
+    llama_context * ctx = llama_init_from_model(model, cparams);
+    if (ctx == nullptr) {
+        llama_model_free(model);
+        return 0;
+    }
+
+    auto * session = new Session();
+    session->model = model;
+    session->ctx = ctx;
+    session->vocab = llama_model_get_vocab(model);
+    session->n_ctx = static_cast<int32_t>(llama_n_ctx(ctx));
+    return static_cast<jlong>(reinterpret_cast<intptr_t>(session));
+}
+
+JNIEXPORT void JNICALL
+Java_com_corejbh_coradian_ai_LlamaBridge_nativeFree(JNIEnv *, jobject, jlong handle) {
+    Session * session = as_session(handle);
+    if (session == nullptr) return;
+    // A generation running on another thread owns the context; wait for it to
+    // notice the cancel flag before tearing the context down under it.
+    session->cancel.store(true);
+    for (int i = 0; i < 400 && session->busy.load(); ++i) {
+        usleep(5000);
+    }
+    if (session->ctx != nullptr) llama_free(session->ctx);
+    if (session->model != nullptr) llama_model_free(session->model);
+    delete session;
+}
+
+JNIEXPORT void JNICALL
+Java_com_corejbh_coradian_ai_LlamaBridge_nativeCancel(JNIEnv *, jobject, jlong handle) {
+    Session * session = as_session(handle);
+    if (session != nullptr) session->cancel.store(true);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_corejbh_coradian_ai_LlamaBridge_nativeContextSize(JNIEnv *, jobject, jlong handle) {
+    Session * session = as_session(handle);
+    return session != nullptr ? session->n_ctx : 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_corejbh_coradian_ai_LlamaBridge_nativeCountTokens(JNIEnv * env, jobject, jlong handle,
+                                                           jstring text) {
+    Session * session = as_session(handle);
+    if (session == nullptr) return -1;
+    std::vector<llama_token> tokens;
+    if (!tokenize(session->vocab, to_string(env, text), tokens)) return -1;
+    return static_cast<jint>(tokens.size());
+}
+
+/**
+ * Applies the model's built-in chat template to the given messages.
+ *
+ * Kotlin sends the conversation as two parallel arrays, so nothing here has to
+ * guess at delimiters. When the GGUF carries no template, a neutral fallback is
+ * used so a model that only understands raw text still gets a usable prompt.
+ */
+JNIEXPORT jstring JNICALL
+Java_com_corejbh_coradian_ai_LlamaBridge_nativeFormatChat(JNIEnv * env, jobject, jlong handle,
+                                                          jobjectArray roles,
+                                                          jobjectArray contents,
+                                                          jboolean add_assistant) {
+    Session * session = as_session(handle);
+    if (session == nullptr) return env->NewStringUTF("");
+
+    const jsize count = env->GetArrayLength(roles);
+    std::vector<std::string> role_strings;
+    std::vector<std::string> content_strings;
+    role_strings.reserve(static_cast<size_t>(count));
+    content_strings.reserve(static_cast<size_t>(count));
+    size_t total_chars = 0;
+    for (jsize i = 0; i < count; ++i) {
+        auto role = static_cast<jstring>(env->GetObjectArrayElement(roles, i));
+        auto content = static_cast<jstring>(env->GetObjectArrayElement(contents, i));
+        role_strings.push_back(to_string(env, role));
+        content_strings.push_back(to_string(env, content));
+        total_chars += content_strings.back().size();
+        env->DeleteLocalRef(role);
+        env->DeleteLocalRef(content);
+    }
+
+    std::vector<llama_chat_message> messages;
+    messages.reserve(static_cast<size_t>(count));
+    for (jsize i = 0; i < count; ++i) {
+        messages.push_back(llama_chat_message{role_strings[i].c_str(), content_strings[i].c_str()});
+    }
+
+    const char * tmpl = llama_model_chat_template(session->model, nullptr);
+    if (tmpl == nullptr) {
+        // No template in the GGUF: a plain transcript still works for the small
+        // instruct models this app targets.
+        std::string plain;
+        for (jsize i = 0; i < count; ++i) {
+            plain += role_strings[i];
+            plain += ": ";
+            plain += content_strings[i];
+            plain += "\n";
+        }
+        if (add_assistant) plain += "assistant: ";
+        return env->NewStringUTF(plain.c_str());
+    }
+
+    std::vector<char> buffer(total_chars * 2 + 4096 + static_cast<size_t>(count) * 256);
+    int32_t needed = llama_chat_apply_template(tmpl, messages.data(), messages.size(),
+                                               add_assistant == JNI_TRUE,
+                                               buffer.data(), static_cast<int32_t>(buffer.size()));
+    if (needed < 0) {
+        return env->NewStringUTF("");
+    }
+    if (static_cast<size_t>(needed) > buffer.size()) {
+        buffer.resize(static_cast<size_t>(needed) + 1024);
+        needed = llama_chat_apply_template(tmpl, messages.data(), messages.size(),
+                                           add_assistant == JNI_TRUE,
+                                           buffer.data(), static_cast<int32_t>(buffer.size()));
+        if (needed < 0) return env->NewStringUTF("");
+    }
+    return env->NewStringUTF(std::string(buffer.data(), static_cast<size_t>(needed)).c_str());
+}
+
+/**
+ * Runs one generation over `prompt` (already formatted) and streams pieces into
+ * `sink.onToken(String)`. Returns the whole generated text.
+ *
+ * `sink.onToken` returning false stops the loop immediately — that is how the
+ * Kotlin side ends a turn on a stop marker or a user cancel without waiting for
+ * the model to finish.
+ */
+JNIEXPORT jstring JNICALL
+Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, jlong handle,
+                                                        jstring prompt, jint max_tokens,
+                                                        jfloat temperature, jfloat top_p,
+                                                        jobject sink) {
+    Session * session = as_session(handle);
+    if (session == nullptr) return env->NewStringUTF("");
+
+    bool expected = false;
+    if (!session->busy.compare_exchange_strong(expected, true)) {
+        return env->NewStringUTF("");
+    }
+    session->cancel.store(false);
+
+    std::string output;
+    std::string error;
+
+    jclass sink_class = sink != nullptr ? env->GetObjectClass(sink) : nullptr;
+    jmethodID on_token = nullptr;
+    if (sink_class != nullptr) {
+        on_token = env->GetMethodID(sink_class, "onToken", "(Ljava/lang/String;)Z");
+    }
+
+    std::vector<llama_token> tokens;
+    if (!tokenize(session->vocab, to_string(env, prompt), tokens)) {
+        session->busy.store(false);
+        return env->NewStringUTF("");
+    }
+
+    const int32_t room = session->n_ctx - 16;
+    if (static_cast<int32_t>(tokens.size()) >= room) {
+        session->busy.store(false);
+        // Signal "the conversation no longer fits" to the caller.
+        return env->NewStringUTF("\u0001CONTEXT_FULL");
+    }
+
+    llama_synchronize(session->ctx);
+    llama_memory_clear(llama_get_memory(session->ctx), true);
+
+    const int32_t n_batch = static_cast<int32_t>(llama_n_batch(session->ctx));
+    for (size_t offset = 0; offset < tokens.size();) {
+        if (session->cancel.load()) break;
+        const int32_t chunk = static_cast<int32_t>(
+            std::min<size_t>(static_cast<size_t>(n_batch), tokens.size() - offset));
+        llama_batch batch = llama_batch_get_one(tokens.data() + offset, chunk);
+        if (llama_decode(session->ctx, batch) != 0) {
+            error = "DECODE_FAILED";
+            break;
+        }
+        offset += static_cast<size_t>(chunk);
+    }
+
+    if (error.empty()) {
+        llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
+        sparams.no_perf = true;
+        llama_sampler * chain = llama_sampler_chain_init(sparams);
+        llama_sampler_chain_add(chain, llama_sampler_init_top_k(40));
+        llama_sampler_chain_add(chain, llama_sampler_init_top_p(top_p > 0.f ? top_p : 0.95f, 1));
+        llama_sampler_chain_add(chain,
+            llama_sampler_init_temp(temperature > 0.f ? temperature : 0.7f));
+        llama_sampler_chain_add(chain, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+
+        std::string scratch;
+        bool stopped = false;
+        for (int32_t generated = 0; generated < max_tokens; ++generated) {
+            if (session->cancel.load()) break;
+
+            const llama_token id = llama_sampler_sample(chain, session->ctx, -1);
+            if (llama_vocab_is_eog(session->vocab, id)) break;
+            llama_sampler_accept(chain, id);
+
+            const char * piece = piece_of(session->vocab, id, scratch);
+            if (piece == nullptr) break;
+            const size_t piece_len = scratch.size();
+            if (piece_len > 0) {
+                output.append(piece, piece_len);
+                if (on_token != nullptr) {
+                    jstring java_piece = env->NewStringUTF(std::string(piece, piece_len).c_str());
+                    jboolean keep_going = env->CallBooleanMethod(sink, on_token, java_piece);
+                    env->DeleteLocalRef(java_piece);
+                    if (env->ExceptionCheck()) {
+                        env->ExceptionClear();
+                        stopped = true;
+                    }
+                    if (keep_going == JNI_FALSE) stopped = true;
+                }
+                if (stopped) break;
+            }
+
+            llama_token next = id;
+            llama_batch batch = llama_batch_get_one(&next, 1);
+            if (llama_decode(session->ctx, batch) != 0) break;
+        }
+        llama_sampler_free(chain);
+    }
+
+    session->busy.store(false);
+    if (!error.empty()) {
+        return env->NewStringUTF(("\u0001" + error).c_str());
+    }
+    return env->NewStringUTF(output.c_str());
+}
+
+}  // extern "C"

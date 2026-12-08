@@ -1,135 +1,113 @@
 <p align="center">
-  <img src="docs/icon.png" width="120" alt="Coradian: two cyan cards, one behind the other, on a near-black field">
+  <img src="docs/icon.png" width="120" alt="Coradian: two cyan cards, one behind the other, on a dark field">
 </p>
 
 <h1 align="center">Coradian</h1>
 
-<p align="center"><b>An offline Markdown vault for Android. Your notes are files, and the files are yours.</b><br>
-No account, no sync, no network permission — a local <code>.md</code> vault with <code>[[WikiLinks]]</code>, backlinks, tags and a live graph.</p>
+<p align="center"><b>An offline Markdown vault with an agent that runs on your phone.</b><br>
+Your notes are <code>.md</code> files you can open with any editor. The model that answers questions about them
+is loaded from a file you choose, runs on the phone's CPU, and never sends a note anywhere.</p>
 
 <p align="center">
-  <img alt="Release v1.0.0" src="https://img.shields.io/badge/release-v1.0.0-00E5FF?style=flat-square">
+  <img alt="Release v1.1.0" src="https://img.shields.io/badge/release-v1.1.0-00D8EB?style=flat-square">
   <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3ddc84?style=flat-square">
+  <img alt="arm64-v8a" src="https://img.shields.io/badge/ABI-arm64--v8a-00D8EB?style=flat-square">
   <img alt="Kotlin 2.0.21" src="https://img.shields.io/badge/Kotlin-2.0.21-7f52ff?style=flat-square">
-  <img alt="Jetpack Compose" src="https://img.shields.io/badge/UI-Jetpack%20Compose-4285f4?style=flat-square">
-  <img alt="No internet permission" src="https://img.shields.io/badge/network-none-05080F?style=flat-square">
-  <img alt="MIT License" src="https://img.shields.io/badge/license-MIT-00E5FF?style=flat-square">
+  <img alt="llama.cpp" src="https://img.shields.io/badge/llama.cpp-b6300-00D8EB?style=flat-square">
+  <img alt="whisper.cpp" src="https://img.shields.io/badge/whisper.cpp-v1.7.6-00D8EB?style=flat-square">
+  <img alt="MIT License" src="https://img.shields.io/badge/license-MIT-00D8EB?style=flat-square">
 </p>
 
 ```
-coradian://vault
+coradian://home
 ──────────────────────────────────────────────
-  04 NOTES · 07 LINKS · 03 TAGS       ● OFFLINE
-  SEARCH TITLE OR CONTENT
-  #all  #bitcoin  #cypherpunk  #markdown  #offline
+  ☰                                    +    ⋮
 
-  ▌ Welcome to Coradian                  ↗2 ↘1
-    Coradian is a fully offline Markdown vault…
-    08 DEC 2026 · 1.2 KB          #welcome
+                 ◇  the cube turns while
+                    the model is thinking
 
-  ▌ Cypherpunk Manifesto                ↗2 ↘1
-    Privacy is not a feature to be requested…
-    08 DEC 2026 · 986 B           #privacy
+              무엇을 도와드릴까요?
 
-  ▌ Bitcoin Research                    ↗2 ↘1
-    A reading trail, kept as a thinking tool…
-    08 DEC 2026 · 1.1 KB          #research
-
-                                  [ GRAPH ]  [ + ]
+  ┌────────────────────────────────────────┐
+  │ Ask, or search your notes  ●Web  ⧉  ↑  │
+  └────────────────────────────────────────┘
 ```
 
 ## What it is
 
-Coradian is a notes app that never learned how to talk to a network. Every note is a
-real Markdown file in the app's private vault, and every feature is built on top of
-those files: search, tags, backlinks, the graph, export, import.
+A vault of plain Markdown files, plus a local agent that can read them.
 
-- **Local `.md` vault** — create, edit, rename and delete notes; each is a file under
-  `filesDir/vault/`. Four sample notes are seeded once on first launch and never
-  again after that.
-- **Markdown and `[[WikiLinks]]`** — headings, lists, task lists, quotes, fenced code,
-  bold/italic/strike, links, `[[Note]]`, `[[Note|shown]]` and `#tags`, split into an
-  edit mode and a clean preview.
-- **Backlinks** — every note shows which notes point at it and what they link to.
-- **Graph** — a deterministic force-directed constellation of all notes and links,
-  drawn on a Compose Canvas. Drag to pan, pinch to zoom, tap a node to open the note.
-- **Export, import, share** — the whole vault as a `.zip` through the share sheet, a
-  single note as `.md`, and import of `.zip`/`.md` through the system file picker.
-- **Cyan cyberpunk UI** — near-black surfaces, one neon accent, monospace metadata and
-  a grid under everything. English only.
+* **The vault is a folder.** Notes are `.md` files in the app's private storage, in
+  folders you create. `[[WikiLink]]` links notes, `#tag` files them, and a drawer shows
+  the folder tree. Renaming a note rewrites the links that point at it.
+* **The graph is the vault.** Nodes are notes, edges are links, drawn on one black
+  canvas with pan, pinch-zoom and tap-to-open.
+* **The agent is local.** `llama.cpp` runs a GGUF model you download or import, on the
+  phone's CPU. Nothing is loaded until you ask the first question, and `AI OFF` frees it
+  again — 0 MB of model memory while you are only reading notes.
+* **Five tools, no more.** `search_notes`, `read_note`, `create_note`, `append_note`,
+  `web_search`. The first four touch only the vault; the fifth sends a search string to
+  DuckDuckGo and nothing else. Note text is never put in a web query — the prompt says
+  so, and the tool's only input is the query.
+* **Documents in.** `.md`, `.txt`, `.csv`, source code, `.docx`, `.xlsx`, `.pptx`,
+  `.hwpx` and PDF text layers can be attached to a question or opened as text.
+* **Voice notes.** Pick an `.m4a`, `.mp3` or `.wav`; it is decoded to 16 kHz PCM on the
+  device, transcribed by `whisper.cpp`, summarised by the local model, and saved as a
+  `.md` note — with the transcript kept even if the summary fails.
+* **Three languages.** English, 한국어, 日本語. The UI, the assistant's answer language
+  and the tool descriptions all follow the setting.
 
-## Offline by construction
+## What it does not do
 
-The app declares no `android.permission.INTERNET` — there is no line to remove, because
-there is nothing that needs one:
+* It does not sync, sign in, or upload. The only permission the app declares is
+  `INTERNET`, and it is used for exactly two things: downloading a model you asked for,
+  and a web lookup while the `Web` switch is on.
+* It does not run a vision model, an embedding index, or a background service. There is
+  no semantic search: `search_notes` is a case-insensitive text match over titles and
+  bodies.
+* It does not extract text from a scanned PDF. A PDF with no text layer is reported as
+  having no readable text rather than guessed at.
 
-- no networking code and no networking dependency;
-- no accounts, sign-in, analytics, crash reporting or ads;
-- no Google Play Services;
-- `allowBackup=false` plus Android 12+ data-extraction rules, so the system does not
-  copy the vault off the device either.
+## Building
 
-What leaves the phone is only what you hand to the share sheet: a note, or a ZIP you
-asked for.
-
-## The vault is a folder
-
-```
-filesDir/
-└── vault/
-    ├── Welcome to Coradian.md
-    ├── Cypherpunk Manifesto.md
-    ├── Bitcoin Research.md
-    └── Markdown Syntax.md
-```
-
-Renaming a note renames its file, updates its heading and rewrites `[[links]]` to the
-old title across the vault, so the graph keeps its edges. Deleting a note deletes the
-file. There is no database that could disagree with the folder.
-
-## Build
-
-Requirements: JDK 17, Android SDK 36 (compileSdk/targetSdk 36, minSdk 26).
+Requires JDK 17, Android SDK 36, NDK `30.0.16248370` and CMake 3.22.1.
 
 ```bash
-./gradlew :app:assembleRelease
+./gradlew :app:testDebugUnitTest   # 190 unit tests, JVM only
+./gradlew :app:lintDebug
+./gradlew :app:assembleDebug       # builds libcoradian_llama.so + libcoradian_whisper.so
+./gradlew :app:assembleRelease -Pcoradian.unsignedRelease=true
 ```
 
-Release signing is fail-closed: the build stops rather than produce an unsigned
-artifact or one signed with the debug key. Provide `keystore/keystore.properties`
-(`storeFile`, `storePassword`, `keyAlias`, `keyPassword`) or the environment variables
-`CORADIAN_KEYSTORE_FILE`, `CORADIAN_KEYSTORE_PASSWORD`, `CORADIAN_KEY_ALIAS`,
-`CORADIAN_KEY_PASSWORD`. A builder that signs the artifact itself can pass
-`-Pcoradian.unsignedRelease=true`.
+The native engines are built from source in `app/src/main/cpp`:
 
-## Tests
-
-```bash
-./gradlew testDebugUnitTest :app:lintDebug
+```
+cpp/
+  CMakeLists.txt        one Gradle entry point; configures the two engine projects
+  llama-jni/            llama.cpp + ggml + the JNI bridge  -> libcoradian_llama.so
+  whisper-jni/          whisper.cpp + ggml + the JNI bridge -> libcoradian_whisper.so
+  llama/ whisper/       vendored sources at their pinned upstream commits
+  coradian_abi.c        the JNI ABI marker Gradle describes and packages
 ```
 
-55 JVM unit tests cover the Markdown parser and inline runs, `[[WikiLink]]` and `#tag`
-extraction, the backlink/graph index, the force layout, vault file CRUD (including the
-rename link rewrite), and the ZIP export/import round trip with path-traversal
-rejection. Lint reports 0 errors.
+`llama.cpp` and `whisper.cpp` each define a target named `ggml` and each needs its own
+copy, so the two engines are configured as separate CMake projects and linked static
+(`--exclude-libs,ALL`), which leaves five exported symbols per library and no chance of
+one engine interposing on the other.
 
-## Install
+A release artifact is signed only with real release material (`keystore/keystore.properties`
+or the `CORADIAN_*` environment variables). Without it, a release build fails instead of
+producing something unsigned that looks shippable; pass `-Pcoradian.unsignedRelease=true`
+to get an unsigned APK for inspection.
 
-Download `coradian-v1.0.0.apk` from [Releases](../../releases) and install it on an
-Android 8.0+ device. The APK is signed with the Coradian release key
-(`CN=Coradian`, RSA 4096, APK Signature Scheme v2).
+## Models
 
-## Privacy
-
-Notes are stored in the app's private storage and are readable only by this app. There
-is no telemetry and no remote backup. Export the vault whenever you want a copy you
-hold; import it again on any device running Coradian.
-
-## Credits
-
-Designed and built by 전병헌 ([@CoreJBH](https://github.com/CoreJBH)), with
-**Gilbert (Pickle)** as the AI pair-programmer for the code, tests and this release.
+The shop ranks Hugging Face GGUF repositories against the device's free memory: Q4_K_M,
+Korean/Japanese/English tags, parameter count and recency decide the `RECOMMENDED` row.
+The default is `Qwen3.5-2B-Q4_K_M` (~1.2 GB). Whisper needs a second file — `ggml-base.bin`
+(148 MB) or `ggml-small.bin` (488 MB).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. `llama.cpp` and `whisper.cpp` are MIT-licensed and keep their own notices under
+`app/src/main/cpp/*/LICENSE`.

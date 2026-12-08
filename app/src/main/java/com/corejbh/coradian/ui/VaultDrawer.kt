@@ -1,0 +1,355 @@
+package com.corejbh.coradian.ui
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.corejbh.coradian.data.Note
+import com.corejbh.coradian.ui.components.Glyph
+import com.corejbh.coradian.ui.components.GlyphIcon
+import com.corejbh.coradian.ui.theme.Ink
+import com.corejbh.coradian.ui.theme.LabelStyle
+import com.corejbh.coradian.ui.theme.MetaStyle
+import com.corejbh.coradian.ui.theme.Mono
+
+/**
+ * The vault sidebar: a folder tree, a search box, and the four things you can do
+ * from it.
+ *
+ * It slides over the home screen from the left with a scrim, the way the design
+ * preview showed: the wordmark at the top, a hairline, the tree, then a row of
+ * bare glyphs at the bottom (new note, new folder, graph, settings). Tapping a
+ * folder expands it in place; long-pressing any row opens its actions, which is
+ * where rename, move and delete live so the tree itself stays uncluttered.
+ */
+@Composable
+fun VaultDrawer(
+    open: Boolean,
+    state: CoradianUiState,
+    onClose: () -> Unit,
+    onOpenNote: (Note) -> Unit,
+    onCreateNote: (String?) -> Unit,
+    onCreateFolder: (String) -> Unit,
+    onRename: (String, Boolean) -> Unit,
+    onMove: (String, Boolean) -> Unit,
+    onDelete: (String, Boolean) -> Unit,
+    onOpenGraph: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onToggleAi: () -> Unit,
+    onImport: () -> Unit,
+    onExport: () -> Unit
+) {
+    val strings = state.strings
+    val expanded = remember { mutableStateMapOf<String, Boolean>() }
+    var query by remember { mutableStateOf("") }
+    Box(Modifier.fillMaxSize()) {
+        AnimatedVisibility(
+            visible = open,
+            enter = fadeIn(tween(160)),
+            exit = fadeOut(tween(160))
+        ) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Ink.Night.copy(alpha = 0.55f))
+                    .clickable(onClick = onClose)
+            )
+        }
+
+        AnimatedVisibility(
+            visible = open,
+            enter = slideInHorizontally(tween(220)) { -it },
+            exit = slideOutHorizontally(tween(200)) { -it }
+        ) {
+            Column(
+                Modifier
+                    .width(292.dp)
+                    .fillMaxHeight()
+                    .background(Ink.PanelRaised)
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+            ) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(start = 20.dp, end = 10.dp, top = 18.dp, bottom = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "CORADIAN",
+                        style = TextStyle(
+                            fontFamily = Mono,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 4.2.sp
+                        ),
+                        color = Ink.CyanDeep
+                    )
+                    Spacer(Modifier.weight(1f))
+                    GlyphIcon(Glyph.CLOSE, "Close", tint = Ink.Dim, onClick = onClose)
+                }
+
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.Border))
+
+                Row(
+                    Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    StatePill(
+                        label = if (state.aiEnabled) strings.aiOn else strings.aiOff,
+                        active = state.aiEnabled,
+                        onClick = onToggleAi
+                    )
+                    StatePill(
+                        label = state.modelName ?: strings.noModels,
+                        active = state.modelName != null,
+                        onClick = onOpenSettings
+                    )
+                }
+
+                SearchRow(query, strings.searchNotes) { query = it }
+
+                val rows = remember(state.notes, state.folders, expanded.toMap(), query) {
+                    val notes = if (query.isBlank()) state.notes else state.notes.filter { note ->
+                        val haystack = (note.title + "\n" + note.path + "\n" + note.content).lowercase()
+                        query.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+                            .all { haystack.contains(it) }
+                    }
+                    val folders = if (query.isBlank()) state.folders else {
+                        val filtered = state.folders.filter { folder ->
+                            folder.lowercase().contains(query.trim().lowercase())
+                        }
+                        filtered.ifEmpty { state.folders }
+                    }
+                    VaultTree.rows(notes, folders, expanded.filterValues { it }.keys)
+                }
+
+                LazyColumn(
+                    Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    if (rows.isEmpty()) {
+                        item {
+                            Text(
+                                strings.noNotes,
+                                style = MetaStyle.copy(fontSize = 10.sp),
+                                color = Ink.Dim,
+                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp)
+                            )
+                        }
+                    }
+                    items(rows, key = { (if (it.isFolder) "f:" else "n:") + it.path }) { row ->
+                        DrawerRow(
+                            row = row,
+                            strings = strings,
+                            onToggleFolder = {
+                                expanded[row.path] = !(expanded[row.path] ?: false)
+                            },
+                            onOpenNote = { row.note?.let(onOpenNote) },
+                            onCreateNote = { onCreateNote(if (row.isFolder) row.path else null) },
+                            onCreateFolder = { onCreateFolder(if (row.isFolder) row.path else "") },
+                            onRename = { onRename(row.path, row.isFolder) },
+                            onMove = { onMove(row.path, row.isFolder) },
+                            onDelete = { onDelete(row.path, row.isFolder) }
+                        )
+                    }
+                }
+
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Ink.Border))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    GlyphIcon(Glyph.NOTE_NEW, strings.newNote, tint = Ink.Muted) { onCreateNote(null) }
+                    GlyphIcon(Glyph.FOLDER_NEW, strings.newFolder, tint = Ink.Muted) { onCreateFolder("") }
+                    GlyphIcon(Glyph.GRAPH, strings.graph, tint = Ink.Muted, onClick = onOpenGraph)
+                    GlyphIcon(Glyph.IMPORT, strings.importVault, tint = Ink.Muted, onClick = onImport)
+                    GlyphIcon(Glyph.EXPORT, strings.exportVault, tint = Ink.Muted, onClick = onExport)
+                    GlyphIcon(Glyph.GEAR, strings.settings, tint = Ink.Muted, onClick = onOpenSettings)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatePill(label: String, active: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .background(
+                if (active) Ink.Cyan.copy(alpha = 0.10f) else Ink.Panel,
+                RoundedCornerShape(12.dp)
+            )
+            .border(1.dp, if (active) Ink.BorderBright else Ink.Border, RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(Modifier.size(4.dp).background(if (active) Ink.Cyan else Ink.Dim, RoundedCornerShape(2.dp)))
+        Spacer(Modifier.width(6.dp))
+        Text(
+            label,
+            style = MetaStyle.copy(fontSize = 9.sp),
+            color = if (active) Ink.Cyan else Ink.Dim,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun SearchRow(query: String, hint: String, onChange: (String) -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .height(38.dp)
+            .background(Ink.Night, RoundedCornerShape(19.dp))
+            .border(1.dp, Ink.Border, RoundedCornerShape(19.dp))
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        GlyphIcon(Glyph.SEARCH, null, tint = Ink.Dim, strokeWidth = 1.4f)
+        Spacer(Modifier.width(8.dp))
+        BasicTextField(
+            value = query,
+            onValueChange = onChange,
+            singleLine = true,
+            modifier = Modifier.weight(1f),
+            textStyle = TextStyle(fontSize = 12.sp, color = Ink.Cyan),
+            cursorBrush = SolidColor(Ink.Cyan),
+            decorationBox = { inner ->
+                Box {
+                    if (query.isEmpty()) {
+                        Text(hint, style = TextStyle(fontSize = 12.sp), color = Ink.Dim, maxLines = 1)
+                    }
+                    inner()
+                }
+            }
+        )
+        if (query.isNotEmpty()) {
+            GlyphIcon(Glyph.CLOSE, "Clear", tint = Ink.Dim, strokeWidth = 1.4f) { onChange("") }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun DrawerRow(
+    row: SidebarRow,
+    strings: Strings,
+    onToggleFolder: () -> Unit,
+    onOpenNote: () -> Unit,
+    onCreateNote: () -> Unit,
+    onCreateFolder: () -> Unit,
+    onRename: () -> Unit,
+    onMove: () -> Unit,
+    onDelete: () -> Unit
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    Box {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = (6 + row.depth * 14).dp, end = 4.dp)
+                .height(40.dp)
+                .background(
+                    if (!row.isFolder && row.note != null) Ink.Cyan.copy(alpha = 0.04f) else Ink.PanelRaised,
+                    RoundedCornerShape(6.dp)
+                )
+                .combinedClickable(
+                    onClick = { if (row.isFolder) onToggleFolder() else onOpenNote() },
+                    onLongClick = { menuOpen = true }
+                )
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (row.isFolder) {
+                GlyphIcon(
+                    if (row.expanded) Glyph.CHEVRON_DOWN else Glyph.CHEVRON_RIGHT,
+                    if (row.expanded) strings.collapse else strings.expand,
+                    tint = Ink.Dim,
+                    strokeWidth = 1.3f
+                )
+                Spacer(Modifier.width(4.dp))
+                GlyphIcon(Glyph.FOLDER, null, tint = Ink.CyanDeep, strokeWidth = 1.4f)
+            } else {
+                Spacer(Modifier.width(24.dp))
+                GlyphIcon(Glyph.FILE, null, tint = Ink.CyanDeep, strokeWidth = 1.3f)
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                row.name,
+                style = TextStyle(
+                    fontFamily = Mono,
+                    fontSize = 12.5.sp,
+                    fontWeight = if (row.isFolder) FontWeight.Medium else FontWeight.Normal
+                ),
+                color = if (row.isFolder) Ink.Muted else Ink.Cyan,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+            MenuAction(strings.newNote) { menuOpen = false; onCreateNote() }
+            if (row.isFolder) MenuAction(strings.newFolder) { menuOpen = false; onCreateFolder() }
+            MenuAction(strings.rename) { menuOpen = false; onRename() }
+            MenuAction(strings.moveTo) { menuOpen = false; onMove() }
+            MenuAction(strings.delete) { menuOpen = false; onDelete() }
+        }
+    }
+}
+
+@Composable
+private fun MenuAction(label: String, onClick: () -> Unit) {
+    DropdownMenuItem(
+        text = { Text(label, style = TextStyle(fontFamily = Mono, fontSize = 12.sp), color = Ink.Muted) },
+        onClick = onClick
+    )
+}

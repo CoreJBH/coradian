@@ -1,0 +1,63 @@
+package com.corejbh.coradian.ui
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.abs
+
+class TesseractTest {
+
+    @Test
+    fun `a hypercube has sixteen corners and thirty two edges`() {
+        assertEquals(16, Tesseract.corners.size)
+        assertEquals(32, Tesseract.edges.size)
+    }
+
+    @Test
+    fun `every edge joins corners one axis apart`() {
+        Tesseract.edges.forEach { (a, b) ->
+            val differences = (0..3).count { axis -> Tesseract.corners[a][axis] != Tesseract.corners[b][axis] }
+            assertEquals(1, differences)
+        }
+    }
+
+    @Test
+    fun `every corner is the endpoint of four edges`() {
+        val degree = IntArray(16)
+        Tesseract.edges.forEach { (a, b) -> degree[a]++; degree[b]++ }
+        assertTrue(degree.all { it == 4 })
+    }
+
+    @Test
+    fun `projection stays finite for any angle`() {
+        listOf(0f, 0.7f, 1.57f, 3.14f, 4.71f, 6.28f).forEach { angle ->
+            val points = Tesseract.project(angle, angle * 0.5f, angle * 0.3f, angle * 0.2f)
+            assertEquals(16, points.size)
+            assertTrue(points.all { it.x.isFinite() && it.y.isFinite() && it.depth.isFinite() })
+        }
+    }
+
+    @Test
+    fun `projection is deterministic`() {
+        val first = Tesseract.project(0.9f, 0.7f, 0.34f, 0.16f)
+        val second = Tesseract.project(0.9f, 0.7f, 0.34f, 0.16f)
+        first.zip(second).forEach { (a, b) ->
+            assertTrue(abs(a.x - b.x) < 1e-6f)
+            assertTrue(abs(a.y - b.y) < 1e-6f)
+        }
+    }
+
+    @Test
+    fun `fitting places every point inside the requested radius`() {
+        val fitted = Tesseract.fit(Tesseract.project(1.2f, 0.4f, 0.2f, 0.1f), radius = 100f)
+        val farthest = fitted.maxOf { kotlin.math.hypot(it.x, it.y) }
+        assertTrue(farthest <= 100.5f)
+        assertTrue(farthest > 50f)
+    }
+
+    @Test
+    fun `depth varies, which is what shades the near cube brighter`() {
+        val depths = Tesseract.project(0.9f, 0.7f, 0.34f, 0.16f).map { it.depth }
+        assertTrue(depths.max() - depths.min() > 0.2f)
+    }
+}

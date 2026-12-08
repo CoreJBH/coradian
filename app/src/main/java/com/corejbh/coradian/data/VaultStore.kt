@@ -3,12 +3,17 @@ package com.corejbh.coradian.data
 import java.io.File
 
 /**
- * The vault as a directory of real `.md` files.
+ * The vault as a directory tree of real `.md` files.
  *
  * Every operation is a plain file operation on [root]; there is no database and
- * no cached index that could disagree with what is on disk. The class holds no
- * Android types, so its behaviour (including rename and its link rewrite) is
- * covered by JVM unit tests.
+ * no cached index that could disagree with what is on disk. A path handed to
+ * this class is always vault-relative and `/`-separated (`메모/주간회의.md`);
+ * anything that would escape the root (`..`, absolute paths, drive letters,
+ * control characters) is rejected rather than normalised, so a corrupt ZIP or a
+ * model-generated path cannot write outside the vault.
+ *
+ * The class holds no Android types, so its behaviour — including folder moves
+ * and the link rewrite on rename — is covered by JVM unit tests.
  */
 class VaultStore(val root: File) {
 
@@ -18,13 +23,14 @@ class VaultStore(val root: File) {
 
     // ------------------------------------------------------------------ reading
 
+    /** Every note in the vault, newest first. */
     fun listNotes(): List<Note> =
         mdFiles()
             .mapNotNull { readFile(it) }
             .sortedWith(compareByDescending<Note> { it.modifiedAt }.thenBy { it.title.lowercase() })
 
-    fun read(fileName: String): Note? {
-        val file = fileFor(fileName) ?: return null
+    fun read(path: String): Note? {
+        val file = fileFor(path) ?: return null
         if (!file.isFile) return null
         return readFile(file)
     }
@@ -32,77 +38,152 @@ class VaultStore(val root: File) {
     fun findByTitle(title: String): Note? {
         val key = NoteKeys.normalize(title)
         if (key.isEmpty()) return null
-        return listNotes().firstOrNull { NoteKeys.normalize(it.title) == key }
-            ?: listNotes().firstOrNull { NoteKeys.fileKey(it.fileName) == key }
+        val notes = listNotes()
+        return notes.firstOrNull { NoteKeys.pathKey(it.path) == key }
+            ?: notes.firstOrNull { NoteKeys.normalize(it.title) == key }
+            ?: notes.firstOrNull { NoteKeys.fileKey(it.fileName) == key }
     }
 
     fun existsTitle(title: String): Boolean = findByTitle(title) != null
 
-    fun mdFiles(): List<File> =
-        root.listFiles { file -> file.isFile && file.name.endsWith(".md", ignoreCase = true) }
-            ?.sortedBy { it.name.lowercase() }
-            ?: emptyList()
+    fun mdFiles(): List<File> = walk(root).sortedBy { it.pathTo(root).lowercase() }
+
+    /** Every folder in the vault as a vault-relative path, parents first. */
+    fun folders(): List<String> {
+        val found = ArrayList<String>()
+        fun visit(dir: File, prefix: String, depth: Int) {
+            if (depth > MAX_DEPTH) return
+            dir.listFiles()?.sortedBy { it.name.lowercase() }?.forEach { entry ->
+                if (!entry.isDirectory) return@forEach
+                if (entry.name.startsWith(".")) return@forEach
+                val path = if (prefix.isEmpty()) entry.name else "$prefix/${entry.name}"
+                found += path
+                visit(entry, path, depth + 1)
+            }
+        }
+        visit(root, "", 0)
+        return found
+    }
 
     fun totalBytes(): Long = mdFiles().sumOf { it.length() }
 
     // ------------------------------------------------------------------ writing
 
-    fun create(title: String, content: String): Note {
+    fun create(title: String, folder: String? = null): Note {
         val cleanTitle = title.trim().ifBlank { "Untitled" }
-        val fileName = uniqueFileName(cleanTitle)
-        val body = content.ifBlank { "# $cleanTitle\n" }
-        writeAtomic(File(root, fileName), body)
-        return read(fileName) ?: error("Note was written but cannot be read: $fileName")
+        val targetFolder = normalizedFolder(folder)
+        if (targetFolder == null) error("Invalid folder: $folder")
+        val fileName = uniqueFileName(cleanTitle, targetFolder)
+        val path = if (targetFolder.isEmpty()) fileName else "$targetFolder/$fileName"
+        val body = "# $cleanTitle\n"
+        writeAtomic(File(root, path), body)
+        return read(path) ?: error("Note was written but cannot be read: $path")
     }
 
-    fun save(fileName: String, content: String): Note? {
-        val file = fileFor(fileName) ?: return null
+    fun save(path: String, content: String): Note? {
+        val file = fileFor(path) ?: return null
         if (!file.isFile) return null
         val body = if (content.endsWith("\n")) content else content + "\n"
         writeAtomic(file, body)
         return readFile(file)
     }
 
-    fun delete(fileName: String): Boolean {
-        val file = fileFor(fileName) ?: return false
+    fun delete(path: String): Boolean {
+        val file = fileFor(path) ?: return false
         return file.isFile && file.delete()
     }
 
     /**
      * Renames a note: the heading is updated to [newTitle], the file is renamed
-     * to match, and every `[[old title]]` in the vault is rewritten to the new
-     * title so the graph does not lose an edge to a rename.
+     * to match inside the same folder, and every `[[old title]]` in the vault is
+     * rewritten to the new title so the graph does not lose an edge to a rename.
      */
-    fun rename(fileName: String, newTitle: String): Note? {
-        val note = read(fileName) ?: return null
+    fun rename(path: String, newTitle: String): Note? {
+        val note = read(path) ?: return null
         val cleanTitle = newTitle.trim()
         if (cleanTitle.isEmpty()) return null
 
-        val targetName = uniqueFileName(cleanTitle, excluding = fileName)
+        val folder = note.folder
+        val targetName = uniqueFileName(cleanTitle, folder, excluding = path)
+        val targetPath = if (folder.isEmpty()) targetName else "$folder/$targetName"
         val rewritten = replaceTitleHeading(note.content, cleanTitle)
-        if (targetName != fileName) {
-            val source = File(root, fileName)
-            val target = File(root, targetName)
+        if (targetPath != path) {
+            val source = File(root, path)
+            val target = File(root, targetPath)
+            target.parentFile?.mkdirs()
             if (!source.renameTo(target)) return null
         }
-        writeAtomic(File(root, targetName), rewritten)
+        writeAtomic(File(root, targetPath), rewritten)
         rewriteInboundLinks(
-            oldKeys = setOf(NoteKeys.normalize(note.title), NoteKeys.fileKey(fileName)),
+            oldKeys = inboundKeys(note),
             newTitle = cleanTitle,
-            exceptFile = targetName
+            exceptPath = targetPath
         )
-        return read(targetName)
+        return read(targetPath)
     }
 
-    fun uniqueFileName(title: String, excluding: String? = null): String {
+    /** Moves a note into [folder] ("" for the vault root), keeping its title. */
+    fun move(path: String, folder: String?): Note? {
+        val note = read(path) ?: return null
+        val targetFolder = normalizedFolder(folder) ?: return null
+        if (targetFolder == note.folder) return note
+        val targetName = uniqueFileName(note.title, targetFolder, excluding = path)
+        val targetPath = if (targetFolder.isEmpty()) targetName else "$targetFolder/$targetName"
+        val target = File(root, targetPath)
+        target.parentFile?.mkdirs()
+        if (!File(root, path).renameTo(target)) return null
+        return read(targetPath)
+    }
+
+    fun createFolder(path: String): Boolean {
+        val clean = normalizedFolder(path) ?: return false
+        if (clean.isEmpty()) return false
+        val dir = File(root, clean)
+        return dir.isDirectory || dir.mkdirs()
+    }
+
+    /**
+     * Renames a folder and returns its new path, or null when the name is not
+     * usable. Every note below the folder keeps its own name.
+     */
+    fun renameFolder(path: String, newName: String): String? {
+        val clean = normalizedFolder(path) ?: return null
+        if (clean.isEmpty()) return null
+        val stem = sanitizeFileStem(newName)
+        if (stem.isBlank()) return null
+        val parent = clean.substringBeforeLast('/', "")
+        val target = if (parent.isEmpty()) stem else "$parent/$stem"
+        if (target == clean) return clean
+        if (File(root, target).exists()) return null
+        val source = File(root, clean)
+        if (!source.isDirectory) return null
+        val moved = source.renameTo(File(root, target))
+        return if (moved) target else null
+    }
+
+    /** Deletes a folder only when it holds nothing; a lossy delete is explicit. */
+    fun deleteFolder(path: String, recursive: Boolean = false): Boolean {
+        val clean = normalizedFolder(path) ?: return false
+        if (clean.isEmpty()) return false
+        val dir = File(root, clean)
+        if (!dir.isDirectory) return false
+        return if (recursive) dir.deleteRecursively() else dir.delete()
+    }
+
+    fun uniqueFileName(title: String, folder: String = "", excluding: String? = null): String {
         val stem = sanitizeFileStem(title)
+        val dir = if (folder.isEmpty()) root else File(root, folder)
         var candidate = "$stem.md"
         var counter = 2
-        while (candidate != excluding && File(root, candidate).exists()) {
+        while (true) {
+            val candidatePath = if (folder.isEmpty()) candidate else "$folder/$candidate"
+            val taken = File(dir, candidate).exists()
+            // The note being renamed or moved is not "taken": its own file is
+            // the one about to be replaced at the same path.
+            if (!taken || candidatePath == excluding) return candidate
             candidate = "$stem-$counter.md"
             counter++
         }
-        return candidate
     }
 
     // ------------------------------------------------------------------ search
@@ -112,17 +193,24 @@ class VaultStore(val root: File) {
         val terms = query.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (terms.isEmpty()) return listNotes()
         return listNotes().filter { note ->
-            val haystack = (note.title + "\n" + note.content).lowercase()
+            val haystack = (note.title + "\n" + note.path + "\n" + note.content).lowercase()
             terms.all { haystack.contains(it) }
         }
     }
 
     // ------------------------------------------------------------------ helpers
 
+    /** Turns a vault-relative path into a file inside the vault, or null. */
+    fun fileFor(path: String): File? {
+        val clean = normalizeRelative(path) ?: return null
+        if (clean.isEmpty()) return null
+        return File(root, clean)
+    }
+
     private fun readFile(file: File): Note? = try {
         val content = file.readText(Charsets.UTF_8)
         Note(
-            fileName = file.name,
+            path = file.pathTo(root),
             title = deriveTitle(content, file.name),
             content = content,
             modifiedAt = file.lastModified(),
@@ -133,6 +221,7 @@ class VaultStore(val root: File) {
     }
 
     private fun writeAtomic(target: File, text: String) {
+        target.parentFile?.mkdirs()
         val temp = File(target.parentFile ?: root, ".${target.name}.tmp")
         temp.writeText(text, Charsets.UTF_8)
         if (!temp.renameTo(target)) {
@@ -141,19 +230,18 @@ class VaultStore(val root: File) {
         }
     }
 
-    private fun fileFor(fileName: String): File? {
-        val simple = File(fileName).name
-        if (simple != fileName) return null
-        if (!simple.endsWith(".md", ignoreCase = true)) return null
-        if (simple.startsWith(".")) return null
-        return File(root, simple)
-    }
+    /** Keys a `[[link]]` could use to mean this note before it was renamed. */
+    private fun inboundKeys(note: Note): Set<String> = setOf(
+        NoteKeys.pathKey(note.path),
+        NoteKeys.normalize(note.title),
+        NoteKeys.fileKey(note.fileName)
+    ).filter { it.isNotEmpty() }.toSet()
 
-    private fun rewriteInboundLinks(oldKeys: Set<String>, newTitle: String, exceptFile: String) {
+    private fun rewriteInboundLinks(oldKeys: Set<String>, newTitle: String, exceptPath: String) {
         if (oldKeys.isEmpty()) return
         val link = Regex("""\[\[([^\[\]\n|]{1,160})(\|[^\[\]\n]{1,160})?]]""")
         mdFiles().forEach { file ->
-            if (file.name == exceptFile) return@forEach
+            if (file.pathTo(root) == exceptPath) return@forEach
             val text = try {
                 file.readText(Charsets.UTF_8)
             } catch (_: Exception) {
@@ -164,7 +252,8 @@ class VaultStore(val root: File) {
                 val target = match.groupValues[1].trim()
                 val key = NoteKeys.normalize(target)
                 val slashKey = key.replace('-', ' ').replace('_', ' ')
-                val matches = oldKeys.contains(key) || oldKeys.contains(slashKey)
+                val matches = oldKeys.contains(key) || oldKeys.contains(slashKey) ||
+                    oldKeys.contains(NoteKeys.pathKey(target))
                 if (matches) {
                     changed = true
                     val alias = match.groupValues[2]
@@ -177,7 +266,48 @@ class VaultStore(val root: File) {
         }
     }
 
+    private fun walk(dir: File, depth: Int = 0): List<File> {
+        if (depth > MAX_DEPTH) return emptyList()
+        val entries = dir.listFiles() ?: return emptyList()
+        val out = ArrayList<File>()
+        entries.sortedBy { it.name.lowercase() }.forEach { entry ->
+            if (entry.name.startsWith(".")) return@forEach
+            if (entry.isDirectory) {
+                out += walk(entry, depth + 1)
+            } else if (entry.name.endsWith(".md", ignoreCase = true)) {
+                out += entry
+            }
+        }
+        return out
+    }
+
     companion object {
+        const val MAX_DEPTH = 8
+        const val MAX_PATH_CHARS = 240
+
+        /** Vault-relative normalisation; null when the path is not safe to use. */
+        fun normalizeRelative(path: String): String? {
+            val slashed = path.replace('\\', '/').trim()
+            if (slashed.isEmpty()) return ""
+            if (slashed.length > MAX_PATH_CHARS) return null
+            if (slashed.startsWith("/")) return null
+            if (slashed.length > 1 && slashed[1] == ':') return null
+            if (slashed.any { it.code in 0..31 || it.code == 127 }) return null
+            val segments = slashed.split('/').filter { it.isNotEmpty() }
+            if (segments.isEmpty()) return ""
+            if (segments.size > MAX_DEPTH) return null
+            if (segments.any { it == "." || it == ".." }) return null
+            if (segments.any { seg -> seg.length > 80 || seg.any { it in ILLEGAL } }) return null
+            return segments.joinToString("/")
+        }
+
+        /** A folder path, with "" meaning the vault root; null when invalid. */
+        fun normalizedFolder(folder: String?): String? {
+            if (folder == null) return ""
+            val clean = normalizeRelative(folder) ?: return null
+            return clean
+        }
+
         fun deriveTitle(content: String, fileName: String): String {
             var inFence = false
             for (line in content.lineSequence().take(60)) {
@@ -192,13 +322,14 @@ class VaultStore(val root: File) {
                     if (title.isNotEmpty()) return title
                 }
             }
-            return fileName.removeSuffix(".md").replace('-', ' ').replace('_', ' ').trim().ifBlank { "Untitled" }
+            return fileName.removeSuffix(".md").removeSuffix(".MD").replace('-', ' ').replace('_', ' ').trim().ifBlank { "Untitled" }
         }
 
         fun sanitizeFileStem(title: String): String {
             val cleaned = title.trim()
                 .replace(Regex("""[\\/:*?"<>|]"""), "-")
                 .replace(Regex("""[\u0000-\u001F\u007F]"""), "")
+                .replace(Regex("\\.[.]+$"), "")
                 .replace(Regex("\\s+"), " ")
                 .trim()
                 .trim('.', '-', ' ')
@@ -207,7 +338,17 @@ class VaultStore(val root: File) {
                 .ifBlank { "Untitled" }
             return cleaned
         }
+
+        private val ILLEGAL = charArrayOf(':', '*', '?', '"', '<', '>', '|')
     }
+}
+
+/** Vault-relative path of this file below [root], `/`-separated. */
+fun File.pathTo(root: File): String {
+    val rootPath = root.absolutePath.trimEnd('/')
+    val self = absolutePath
+    if (!self.startsWith(rootPath)) return name
+    return self.removePrefix(rootPath).trimStart('/').replace(File.separatorChar, '/')
 }
 
 private fun replaceTitleHeading(content: String, title: String): String {

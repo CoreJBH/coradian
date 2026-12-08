@@ -4,8 +4,8 @@ import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -25,101 +25,102 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.corejbh.coradian.R
-import com.corejbh.coradian.ui.theme.CyberBackground
 import com.corejbh.coradian.ui.theme.Ink
-import com.corejbh.coradian.ui.theme.LabelStyle
 import com.corejbh.coradian.ui.theme.Mono
 import kotlinx.coroutines.delay
 
 /**
- * The launch screen: the card mark sits in a cyan bloom, the name settles, and
- * the app takes over after a beat. It draws the same vector as the icon, so the
- * system splash and this screen look like one continuous launch.
+ * The launch screen, after v1.1.0's rewrite: black, the mark, the name, and a
+ * hairline that fills once. No grid, no tagline block, no statistics — the first
+ * thing the user sees is the same black field the app itself is, with the cyan
+ * mark in the middle of it.
+ *
+ * It stays for well under a second and hands over without a fade out to another
+ * coloured screen, so the icon the system drew on the splash is followed by the
+ * same mark in the same place.
  */
 @Composable
 fun SplashScreen(onFinished: () -> Unit) {
     var playing by remember { mutableStateOf(false) }
     val progress by animateFloatAsState(
         targetValue = if (playing) 1f else 0f,
-        animationSpec = tween(durationMillis = 1000, easing = LinearOutSlowInEasing),
+        animationSpec = tween(durationMillis = 620, easing = LinearOutSlowInEasing),
         label = "splash-progress"
     )
 
     LaunchedEffect(Unit) {
         playing = true
-        delay(1300)
+        delay(900)
         onFinished()
     }
 
     Box(Modifier.fillMaxSize().background(Ink.Night)) {
-        CyberBackground(Modifier.fillMaxSize(), gridStep = 40.dp)
+        Canvas(Modifier.fillMaxSize()) {
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(Ink.Cyan.copy(alpha = 0.10f), Color.Transparent),
+                    center = center,
+                    radius = size.minDimension * 0.45f
+                ),
+                radius = size.minDimension * 0.45f,
+                center = center
+            )
+        }
 
         Column(
-            Modifier.align(Alignment.Center).padding(horizontal = 28.dp),
+            Modifier.align(Alignment.Center),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Box(Modifier.size(240.dp), contentAlignment = Alignment.Center) {
-                Canvas(Modifier.fillMaxSize()) {
-                    val bloom = size.minDimension * 0.52f
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(Ink.Cyan.copy(alpha = 0.16f), Color.Transparent),
-                            center = center,
-                            radius = bloom
-                        ),
-                        radius = bloom,
-                        center = center
-                    )
-                }
-                Image(
-                    painter = painterResource(R.drawable.ic_launcher_foreground),
-                    contentDescription = null,
-                    modifier = Modifier.fillMaxSize()
-                )
+            Box(Modifier.size(132.dp), contentAlignment = Alignment.Center) {
+                TesseractMini(Modifier.fillMaxSize())
             }
-            Spacer(Modifier.height(22.dp))
+            Spacer(Modifier.height(26.dp))
             Text(
                 "CORADIAN",
                 style = TextStyle(
                     fontFamily = Mono,
-                    fontSize = 25.sp,
+                    fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = 8.sp
+                    letterSpacing = 9.sp
                 ),
-                color = Ink.Cyan,
-                textAlign = TextAlign.Center
+                color = Ink.Cyan
             )
-            Spacer(Modifier.height(12.dp))
-            Text(
-                "OFFLINE MARKDOWN VAULT",
-                style = LabelStyle.copy(fontSize = 9.sp, letterSpacing = 3.6.sp),
-                color = Ink.Muted
-            )
-            Spacer(Modifier.height(32.dp))
-            Box(Modifier.width(172.dp).height(2.dp).background(Ink.Border)) {
+            Spacer(Modifier.height(26.dp))
+            Box(Modifier.width(120.dp).height(1.dp).background(Ink.Border)) {
                 Box(
                     Modifier
                         .fillMaxHeight()
                         .fillMaxWidth(progress)
-                        .background(Brush.horizontalGradient(listOf(Ink.CyanDeep, Ink.Cyan)))
+                        .background(Ink.Cyan)
                 )
             }
         }
+    }
+}
 
-        Text(
-            "LOCAL FILES ONLY · NO NETWORK",
-            style = LabelStyle.copy(fontSize = 8.sp, letterSpacing = 2.4.sp),
-            color = Ink.Dim,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 42.dp)
-        )
+/** The same hypercube, still, at splash size. */
+@Composable
+private fun TesseractMini(modifier: Modifier) {
+    Canvas(modifier) {
+        val points = Tesseract.fit(Tesseract.project(0.9f, 0.7f, 0.34f, 0.16f), size.minDimension * 0.42f)
+            .map { Offset(size.width / 2f + it.x, size.height / 2f + it.y) to it }
+        Tesseract.edges.forEach { (a, b) ->
+            val depth = (points[a].second.depth + points[b].second.depth) / 2f
+            val t = ((depth + 1f) / 2f).coerceIn(0f, 1f)
+            drawLine(
+                color = Ink.Cyan.copy(alpha = 0.15f + 0.8f * t * t),
+                start = points[a].first,
+                end = points[b].first,
+                strokeWidth = if (t > 0.5f) 1.4f else 1f
+            )
+        }
     }
 }

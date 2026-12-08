@@ -2,11 +2,16 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!--
-        No android.permission.INTERNET, and no other network-capable permission:
-        Coradian reads and writes local Markdown files and nothing else. The app
-        has no networking code and no dependency that opens a socket, so this
-        omission is a guarantee the OS enforces, not a convention.
+        v1.1.0 declares exactly one permission, and it is the one the on-device
+        agent needs: INTERNET, for fetching a GGUF model the user chose and for
+        a DuckDuckGo lookup when the Web switch is on.
+
+        No storage permission is requested — notes are the app's own files, and
+        documents arrive through the system picker as one granted URI. No
+        location, camera, contacts or microphone permission either: the voice
+        feature reads an audio file the user picked, it does not record.
     -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:allowBackup="false"
@@ -14,6 +19,7 @@
         android:fullBackupContent="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:largeHeap="true"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="false"
         android:theme="@style/Theme.Coradian">

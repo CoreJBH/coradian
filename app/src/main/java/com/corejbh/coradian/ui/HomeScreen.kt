@@ -1,0 +1,555 @@
+package com.corejbh.coradian.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.corejbh.coradian.data.Note
+import com.corejbh.coradian.ui.components.Glyph
+import com.corejbh.coradian.ui.components.GlyphIcon
+import com.corejbh.coradian.ui.theme.Ink
+import com.corejbh.coradian.ui.theme.LabelStyle
+import com.corejbh.coradian.ui.theme.MetaStyle
+import com.corejbh.coradian.ui.theme.Mono
+
+/**
+ * The home screen: an empty black field with the hypercube in the middle, a slim
+ * input pill at the bottom, and a drawer one tap away.
+ *
+ * With AI on, the screen is the assistant — the cube turns while a model is
+ * working, answers stream in above the pill, and a tool call appears as one
+ * quiet line rather than a panel. With AI off, the same screen becomes the note
+ * list: no prompt, no cube, just the vault.
+ */
+@Composable
+fun HomeScreen(
+    state: CoradianUiState,
+    onOpenDrawer: () -> Unit,
+    onNewNote: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenGraph: () -> Unit,
+    onOpenNote: (Note) -> Unit,
+    onSend: (String) -> Unit,
+    onAttach: () -> Unit,
+    onVoice: () -> Unit,
+    onToggleWeb: () -> Unit,
+    onStop: () -> Unit,
+    onNewChat: () -> Unit,
+    onImport: () -> Unit,
+    onExport: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val strings = state.strings
+    var menuOpen by remember { mutableStateOf(false) }
+    var input by remember { mutableStateOf("") }
+    val focus = remember { FocusRequester() }
+
+    Column(modifier.fillMaxSize().imePadding()) {
+        HomeTopBar(
+            onOpenDrawer = onOpenDrawer,
+            onNewNote = onNewNote,
+            onMenu = { menuOpen = true }
+        )
+        Box {
+            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                MenuItem(strings.newChat) { menuOpen = false; onNewChat() }
+                MenuItem(strings.graph) { menuOpen = false; onOpenGraph() }
+                MenuItem(strings.importVault) { menuOpen = false; onImport() }
+                MenuItem(strings.exportVault) { menuOpen = false; onExport() }
+                MenuItem(strings.settings) { menuOpen = false; onOpenSettings() }
+            }
+        }
+
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            if (!state.aiEnabled) {
+                NotesView(state = state, onOpenNote = onOpenNote, onNewNote = onNewNote)
+            } else if (state.chat.isEmpty()) {
+                Hero(state)
+            } else {
+                ChatList(state = state)
+            }
+        }
+
+        if (state.aiEnabled) {
+            InputPill(
+                state = state,
+                value = input,
+                onValueChange = { input = it },
+                onSend = {
+                    if (input.isNotBlank()) {
+                        onSend(input)
+                        input = ""
+                    }
+                },
+                onAttach = onAttach,
+                onVoice = onVoice,
+                onToggleWeb = onToggleWeb,
+                onStop = onStop,
+                focusRequester = focus
+            )
+        } else {
+            Spacer(Modifier.height(20.dp))
+        }
+    }
+}
+
+@Composable
+private fun MenuItem(label: String, onClick: () -> Unit) {
+    DropdownMenuItem(
+        text = { Text(label, style = TextStyle(fontFamily = Mono, fontSize = 12.sp), color = Ink.Muted) },
+        onClick = onClick
+    )
+}
+
+@Composable
+private fun HomeTopBar(onOpenDrawer: () -> Unit, onNewNote: () -> Unit, onMenu: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .height(56.dp)
+            .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        GlyphIcon(Glyph.SIDEBAR, "Open vault", tint = Ink.Cyan, onClick = onOpenDrawer)
+        Spacer(Modifier.weight(1f))
+        GlyphIcon(Glyph.PLUS, "New note", tint = Ink.Muted, onClick = onNewNote)
+        Spacer(Modifier.width(20.dp))
+        GlyphIcon(Glyph.DOTS, "Menu", tint = Ink.Muted, onClick = onMenu)
+        Spacer(Modifier.width(4.dp))
+    }
+}
+
+/** The cube, its glow, and one line of welcome text. */
+@Composable
+private fun Hero(state: CoradianUiState) {
+    val working = state.status != AiStatus.IDLE
+    Column(
+        Modifier.fillMaxSize(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Box(Modifier.size(168.dp), contentAlignment = Alignment.Center) {
+            Tesseract(Modifier.fillMaxSize(), spinning = working)
+        }
+        Spacer(Modifier.height(30.dp))
+        Text(
+            if (working) state.strings.loadingModel else state.strings.welcome,
+            style = TextStyle(fontFamily = Mono, fontSize = 15.sp, letterSpacing = 0.3.sp),
+            color = Ink.Cyan
+        )
+        Spacer(Modifier.height(12.dp))
+        Text(
+            when (state.status) {
+                AiStatus.LOADING -> state.strings.loadingModel
+                AiStatus.THINKING -> state.strings.thinking
+                AiStatus.STREAMING -> state.strings.streaming
+                AiStatus.TOOL -> state.activeTool?.let { toolLabel(state, it) } ?: state.strings.thinking
+                AiStatus.IDLE -> ""
+            },
+            style = LabelStyle,
+            color = Ink.Dim
+        )
+        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(1.dp))
+    }
+}
+
+@Composable
+private fun ChatList(state: CoradianUiState) {
+    val listState = rememberLazyListState()
+    LaunchedEffect(state.chat.size, state.chat.lastOrNull()?.text?.length) {
+        if (state.chat.isNotEmpty()) listState.scrollToItem(state.chat.size - 1)
+    }
+    LazyColumn(
+        state = listState,
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        items(state.chat, key = { it.id }) { entry ->
+            when (entry.role) {
+                ChatRole.USER -> UserBubble(entry)
+                ChatRole.ASSISTANT -> AssistantBlock(entry, state)
+                ChatRole.TOOL -> ToolLine(entry, state)
+            }
+        }
+        item { Spacer(Modifier.height(4.dp)) }
+    }
+}
+
+@Composable
+private fun UserBubble(entry: ChatEntry) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        Text(
+            entry.text.trim(),
+            modifier = Modifier
+                .background(Ink.PanelRaised, RoundedCornerShape(18.dp))
+                .border(1.dp, Ink.Border, RoundedCornerShape(18.dp))
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .widthIn(max = 300.dp),
+            style = TextStyle(fontSize = 14.sp, lineHeight = 21.sp),
+            color = Ink.Cyan
+        )
+    }
+}
+
+@Composable
+private fun AssistantBlock(entry: ChatEntry, state: CoradianUiState) {
+    Column(Modifier.fillMaxWidth()) {
+        if (entry.text.isBlank() && entry.streaming) {
+            ThreeDots()
+        } else {
+            Text(
+                entry.text.trim(),
+                style = TextStyle(fontSize = 14.sp, lineHeight = 22.sp),
+                color = if (entry.failed) Ink.Muted else Ink.Cyan
+            )
+            if (entry.streaming) {
+                Spacer(Modifier.height(6.dp))
+                Box(Modifier.width(7.dp).height(14.dp).background(Ink.Cyan))
+            }
+            entry.elapsedMillis?.let { elapsed ->
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "${(elapsed / 100.0).toInt() / 10.0}s · ${state.modelName ?: "on-device"}",
+                    style = MetaStyle.copy(fontSize = 9.sp),
+                    color = Ink.Dim
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolLine(entry: ChatEntry, state: CoradianUiState) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        GlyphIcon(
+            glyph = when (entry.tool) {
+                "web_search" -> Glyph.WEB
+                "search_notes" -> Glyph.SEARCH
+                "read_note" -> Glyph.FILE
+                "create_note" -> Glyph.NOTE_NEW
+                "append_note" -> Glyph.PENCIL
+                else -> Glyph.GRAPH
+            },
+            contentDescription = null,
+            tint = Ink.CyanDeep,
+            strokeWidth = 1.4f
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            buildString {
+                append(toolLabel(state, entry.tool ?: ""))
+                if (entry.text.isNotBlank()) append(" · ").append(entry.text)
+            },
+            style = MetaStyle.copy(fontSize = 10.sp, letterSpacing = 0.8.sp),
+            color = Ink.CyanDeep
+        )
+    }
+}
+
+private fun toolLabel(state: CoradianUiState, tool: String): String {
+    val strings = state.strings
+    return when (tool) {
+        "search_notes" -> strings.toolSearchNotes
+        "read_note" -> strings.toolReadNote
+        "create_note" -> strings.toolCreateNote
+        "append_note" -> strings.toolAppendNote
+        "web_search" -> strings.toolWebSearch
+        else -> strings.toolCall
+    }
+}
+
+@Composable
+private fun ThreeDots() {
+    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+        repeat(3) { index ->
+            val alpha = 0.35f + 0.22f * index
+            Box(Modifier.size(6.dp).background(Ink.Cyan.copy(alpha = alpha), RoundedCornerShape(3.dp)))
+        }
+    }
+}
+
+/** The floating pill: message, Web switch, attach, send (or stop while busy). */
+@Composable
+private fun InputPill(
+    state: CoradianUiState,
+    value: String,
+    onValueChange: (String) -> Unit,
+    onSend: () -> Unit,
+    onAttach: () -> Unit,
+    onVoice: () -> Unit,
+    onToggleWeb: () -> Unit,
+    onStop: () -> Unit,
+    focusRequester: FocusRequester
+) {
+    val strings = state.strings
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 16.dp)
+            .height(56.dp)
+            .background(Ink.Panel, RoundedCornerShape(28.dp))
+            .border(1.dp, if (value.isNotEmpty()) Ink.BorderBright else Ink.Border, RoundedCornerShape(28.dp))
+            .padding(start = 18.dp, end = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            modifier = Modifier.weight(1f).focusRequester(focusRequester),
+            singleLine = false,
+            maxLines = 4,
+            textStyle = TextStyle(fontSize = 14.sp, color = Ink.Cyan),
+            cursorBrush = SolidColor(Ink.Cyan),
+            decorationBox = { inner ->
+                Box {
+                    if (value.isEmpty()) {
+                        Text(
+                            strings.placeholder,
+                            style = TextStyle(fontSize = 14.sp),
+                            color = Ink.Dim,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    inner()
+                }
+            }
+        )
+
+        WebToggle(state.webEnabled, strings.webOn, strings.webOff, onToggleWeb)
+        Spacer(Modifier.width(6.dp))
+        GlyphIcon(Glyph.CLIP, strings.attach, tint = Ink.Muted, onClick = onAttach)
+        Spacer(Modifier.width(14.dp))
+        GlyphIcon(Glyph.MIC, strings.voiceMemo, tint = Ink.Muted, onClick = onVoice)
+        Spacer(Modifier.width(12.dp))
+
+        if (state.assistantBusy) {
+            Box(
+                Modifier
+                    .size(36.dp)
+                    .background(Ink.Cyan.copy(alpha = 0.16f), RoundedCornerShape(18.dp))
+                    .clickable(onClick = onStop),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(Modifier.size(10.dp).background(Ink.Cyan, RoundedCornerShape(2.dp)))
+            }
+        } else {
+            val enabled = value.isNotBlank()
+            Box(
+                Modifier
+                    .size(36.dp)
+                    .background(if (enabled) Ink.Cyan else Ink.PanelRaised, RoundedCornerShape(18.dp))
+                    .clickable(enabled = enabled, onClick = onSend),
+                contentAlignment = Alignment.Center
+            ) {
+                GlyphIcon(
+                    Glyph.SEND,
+                    strings.send,
+                    tint = if (enabled) Ink.Night else Ink.Dim,
+                    strokeWidth = 2f
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WebToggle(enabled: Boolean, onLabel: String, offLabel: String, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .background(
+                if (enabled) Ink.Cyan.copy(alpha = 0.12f) else Color.Transparent,
+                RoundedCornerShape(14.dp)
+            )
+            .border(
+                1.dp,
+                if (enabled) Ink.BorderBright else Ink.Border,
+                RoundedCornerShape(14.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier
+                .size(5.dp)
+                .background(if (enabled) Ink.Cyan else Ink.Dim, RoundedCornerShape(3.dp))
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            if (enabled) onLabel else offLabel,
+            style = MetaStyle.copy(fontSize = 9.sp, letterSpacing = 0.4.sp),
+            color = if (enabled) Ink.Cyan else Ink.Dim
+        )
+    }
+}
+
+/** AI off: the vault itself, with search, and nothing else on the field. */
+@Composable
+private fun NotesView(state: CoradianUiState, onOpenNote: (Note) -> Unit, onNewNote: () -> Unit) {
+    var query by remember { mutableStateOf("") }
+    val notes = remember(state.notes, query) {
+        if (query.isBlank()) state.notes else state.notes.filter { note ->
+            val haystack = (note.title + "\n" + note.path + "\n" + note.content).lowercase()
+            query.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }.all { haystack.contains(it) }
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .height(44.dp)
+                .background(Ink.Panel, RoundedCornerShape(22.dp))
+                .border(1.dp, Ink.Border, RoundedCornerShape(22.dp))
+                .padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            GlyphIcon(Glyph.SEARCH, null, tint = Ink.Dim, strokeWidth = 1.5f)
+            Spacer(Modifier.width(10.dp))
+            BasicTextField(
+                value = query,
+                onValueChange = { query = it },
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+                textStyle = TextStyle(fontSize = 13.sp, color = Ink.Cyan),
+                cursorBrush = SolidColor(Ink.Cyan),
+                decorationBox = { inner ->
+                    Box {
+                        if (query.isEmpty()) {
+                            Text(
+                                state.strings.searchNotes,
+                                style = TextStyle(fontSize = 13.sp),
+                                color = Ink.Dim
+                            )
+                        }
+                        inner()
+                    }
+                }
+            )
+            Text(
+                state.notes.size.toString(),
+                style = MetaStyle.copy(fontSize = 9.sp),
+                color = Ink.Dim
+            )
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        if (notes.isEmpty()) {
+            Column(
+                Modifier.fillMaxSize(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Text(state.strings.noNotes, style = LabelStyle.copy(letterSpacing = 1.6.sp), color = Ink.Cyan)
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    state.strings.noNotesDetail,
+                    style = TextStyle(fontSize = 12.sp, lineHeight = 18.sp),
+                    color = Ink.Dim,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 48.dp)
+                )
+                Spacer(Modifier.height(24.dp))
+                Text(
+                    state.strings.newNote,
+                    style = MetaStyle.copy(fontSize = 11.sp, letterSpacing = 1.2.sp),
+                    color = Ink.Cyan,
+                    modifier = Modifier
+                        .border(1.dp, Ink.BorderBright, RoundedCornerShape(16.dp))
+                        .clickable(onClick = onNewNote)
+                        .padding(horizontal = 18.dp, vertical = 9.dp)
+                )
+            }
+        } else {
+            LazyColumn(
+                Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                items(notes, key = { it.path }) { note ->
+                    NoteLine(note, state, onOpenNote)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NoteLine(note: Note, state: CoradianUiState, onOpenNote: (Note) -> Unit) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clickable { onOpenNote(note) }
+            .padding(vertical = 12.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                note.title,
+                style = TextStyle(fontFamily = Mono, fontSize = 14.sp, fontWeight = FontWeight.Medium),
+                color = Ink.Cyan,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                note.path.substringBeforeLast('/', ""),
+                style = MetaStyle.copy(fontSize = 9.sp),
+                color = Ink.Dim,
+                maxLines = 1
+            )
+        }
+        Spacer(Modifier.height(5.dp))
+        Text(
+            com.corejbh.coradian.util.Format.snippet(note.content, 120).ifBlank { "—" },
+            style = TextStyle(fontSize = 12.sp, lineHeight = 17.sp),
+            color = Ink.CyanDeep,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}

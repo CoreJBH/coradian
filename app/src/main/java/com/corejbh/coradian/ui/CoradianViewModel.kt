@@ -1,0 +1,657 @@
+package com.corejbh.coradian.ui
+
+import android.app.ActivityManager
+import android.app.Application
+import android.content.Context
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.corejbh.coradian.ai.AiEngine
+import com.corejbh.coradian.ai.AiEvent
+import com.corejbh.coradian.ai.AiMessage
+import com.corejbh.coradian.ai.HuggingFaceClient
+import com.corejbh.coradian.ai.LlamaBridge
+import com.corejbh.coradian.ai.ModelCandidate
+import com.corejbh.coradian.ai.ModelCatalog
+import com.corejbh.coradian.ai.ModelRanker
+import com.corejbh.coradian.ai.ModelStore
+import com.corejbh.coradian.ai.RankedModel
+import com.corejbh.coradian.ai.WhisperBridge
+import com.corejbh.coradian.data.AppLanguage
+import com.corejbh.coradian.data.Note
+import com.corejbh.coradian.data.SettingsStore
+import com.corejbh.coradian.data.VaultRepository
+import com.corejbh.coradian.graph.LinkIndex
+import com.corejbh.coradian.voice.AudioDecoder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+enum class ChatRole { USER, ASSISTANT, TOOL }
+
+data class ChatEntry(
+    val id: Long,
+    val role: ChatRole,
+    val text: String,
+    val streaming: Boolean = false,
+    val tool: String? = null,
+    val notePath: String? = null,
+    val elapsedMillis: Long? = null,
+    val failed: Boolean = false
+)
+
+enum class AiStatus { IDLE, LOADING, THINKING, STREAMING, TOOL }
+
+data class VoiceState(
+    val running: Boolean = false,
+    val stage: Stage = Stage.IDLE,
+    val text: String = "",
+    val notePath: String? = null
+) {
+    enum class Stage { IDLE, DECODING, TRANSCRIBING, SUMMARISING, DONE, FAILED }
+}
+
+data class CoradianUiState(
+    val language: AppLanguage = AppLanguage.EN,
+    val notes: List<Note> = emptyList(),
+    val folders: List<String> = emptyList(),
+    val index: LinkIndex = LinkIndex.EMPTY,
+    val totalBytes: Long = 0,
+    val aiEnabled: Boolean = true,
+    val webEnabled: Boolean = true,
+    val chat: List<ChatEntry> = emptyList(),
+    val status: AiStatus = AiStatus.IDLE,
+    val activeTool: String? = null,
+    val message: String? = null,
+    val modelName: String? = null,
+    val whisperName: String? = null,
+    val whisperLanguage: String = "",
+    val availableRam: Long = 0,
+    val installedModels: List<String> = emptyList(),
+    val shop: List<RankedModel> = emptyList(),
+    val shopLoading: Boolean = false,
+    val downloads: Map<String, Float> = emptyMap(),
+    val voice: VoiceState = VoiceState(),
+    val busy: Boolean = false,
+    val documentsAttached: Int = 0
+) {
+    val strings: Strings get() = LocalizedStrings.of(language)
+    val assistantBusy: Boolean get() = status != AiStatus.IDLE
+}
+
+/**
+ * Everything the screens read and every action they can take.
+ *
+ * The vault is the source of truth: after any write the snapshot is rebuilt from
+ * disk, so a note created by the editor, the drawer or the AI shows up in the
+ * same refresh. The model handle belongs to [AiEngine]; this class only decides
+ * when to load, unload and ask.
+ */
+class CoradianViewModel(app: Application) : AndroidViewModel(app) {
+
+    private val settings = SettingsStore(app)
+    private val vault = VaultRepository(app)
+    private val models = ModelStore(app)
+    private val engine = AiEngine(app, vault, settings, models)
+    private val audio = AudioDecoder(app)
+
+    private val _state = MutableStateFlow(
+        CoradianUiState(
+            language = settings.languageOrDefault(),
+            aiEnabled = settings.aiEnabled,
+            webEnabled = settings.webEnabled,
+            modelName = settings.llamaModel,
+            whisperName = settings.whisperModel,
+            whisperLanguage = settings.whisperLanguage
+        )
+    )
+    val state: StateFlow<CoradianUiState> = _state.asStateFlow()
+
+    private var nextEntryId = 1L
+    private var answerJob: Job? = null
+    private var attachmentText: String? = null
+    private var attachmentName: String? = null
+
+    init {
+        refresh()
+        refreshInstalledModels()
+        _state.update { it.copy(availableRam = availableMemory(app)) }
+    }
+
+    // ------------------------------------------------------------------ vault
+
+    fun refresh() {
+        viewModelScope.launch {
+            val snapshot = withContext(Dispatchers.IO) { vault.snapshot() }
+            _state.update {
+                it.copy(
+                    notes = snapshot.notes,
+                    folders = snapshot.folders,
+                    index = snapshot.index,
+                    totalBytes = snapshot.totalBytes
+                )
+            }
+        }
+    }
+
+    fun note(path: String): Note? = _state.value.notes.firstOrNull { it.path == path }
+
+    fun createNote(title: String, folder: String?, onCreated: (Note?) -> Unit = {}) {
+        viewModelScope.launch {
+            val created = withContext(Dispatchers.IO) { vault.create(title, folder) }
+            refresh()
+            onCreated(created)
+        }
+    }
+
+    fun saveNote(path: String, content: String, onSaved: (Note?) -> Unit = {}) {
+        viewModelScope.launch {
+            val saved = withContext(Dispatchers.IO) { vault.save(path, content) }
+            refresh()
+            onSaved(saved)
+        }
+    }
+
+    fun renameNote(path: String, newTitle: String, onRenamed: (Note?) -> Unit = {}) {
+        viewModelScope.launch {
+            val renamed = withContext(Dispatchers.IO) { vault.rename(path, newTitle) }
+            refresh()
+            onRenamed(renamed)
+        }
+    }
+
+    fun deleteNote(path: String, onDone: () -> Unit = {}) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { vault.delete(path) }
+            refresh()
+            onDone()
+        }
+    }
+
+    fun moveNote(path: String, folder: String?, onMoved: (Note?) -> Unit = {}) {
+        viewModelScope.launch {
+            val moved = withContext(Dispatchers.IO) { vault.move(path, folder) }
+            refresh()
+            onMoved(moved)
+        }
+    }
+
+    fun createFolder(path: String) {
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) { vault.createFolder(path) }
+            refresh()
+            if (!ok) _state.update { it.copy(message = it.strings.folderNotEmpty) }
+        }
+    }
+
+    fun renameFolder(path: String, newName: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { vault.renameFolder(path, newName) }
+            refresh()
+        }
+    }
+
+    fun deleteFolder(path: String) {
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) { vault.deleteFolder(path) }
+            refresh()
+            if (!ok) _state.update { it.copy(message = it.strings.folderNotEmpty) }
+        }
+    }
+
+    fun moveFolder(path: String, folder: String?) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { vault.moveFolder(path, folder) }
+            refresh()
+        }
+    }
+
+    fun importFrom(uri: Uri) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { vault.importFrom(uri) }
+            refresh()
+            val strings = _state.value.strings
+            val message = if (result.count > 0) {
+                String.format(Locale.US, strings.importedCount, result.count)
+            } else {
+                strings.nothingImported
+            }
+            _state.update { it.copy(message = message) }
+        }
+    }
+
+    fun exportVault(onReady: (java.io.File, Int) -> Unit) {
+        viewModelScope.launch {
+            val exported = withContext(Dispatchers.IO) { vault.exportVaultZip() }
+            if (exported != null) onReady(exported.first, exported.second)
+        }
+    }
+
+    fun noteShareFile(note: Note, onReady: (java.io.File) -> Unit) {
+        viewModelScope.launch {
+            val file = withContext(Dispatchers.IO) { vault.exportNoteFile(note) }
+            if (file != null) onReady(file)
+        }
+    }
+
+    fun search(query: String): List<Note> {
+        if (query.isBlank()) return _state.value.notes
+        val terms = query.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        return _state.value.notes.filter { note ->
+            val haystack = (note.title + "\n" + note.path + "\n" + note.content).lowercase()
+            terms.all { haystack.contains(it) }
+        }
+    }
+
+    // ------------------------------------------------------------------ settings
+
+    fun setLanguage(language: AppLanguage) {
+        settings.language = language
+        settings.languageChosen = true
+        _state.update { it.copy(language = language) }
+    }
+
+    fun setAiEnabled(enabled: Boolean) {
+        settings.aiEnabled = enabled
+        _state.update { it.copy(aiEnabled = enabled) }
+        if (!enabled) {
+            // Freeing a model waits for a running generation to notice the cancel
+            // flag, so it must not run on the main thread.
+            viewModelScope.launch(Dispatchers.IO) { engine.unload() }
+            _state.update { it.copy(modelName = null, status = AiStatus.IDLE, activeTool = null) }
+        }
+    }
+
+    fun setWebEnabled(enabled: Boolean) {
+        settings.webEnabled = enabled
+        _state.update { it.copy(webEnabled = enabled) }
+    }
+
+    fun message(text: String?) {
+        _state.update { it.copy(message = text) }
+    }
+
+    fun consumeMessage() {
+        _state.update { it.copy(message = null) }
+    }
+
+    // ------------------------------------------------------------------ chat
+
+    fun newChat() {
+        engine.cancel()
+        answerJob?.cancel()
+        attachmentText = null
+        attachmentName = null
+        _state.update {
+            it.copy(chat = emptyList(), status = AiStatus.IDLE, activeTool = null, documentsAttached = 0)
+        }
+    }
+
+    fun attachDocument(uri: Uri) {
+        viewModelScope.launch {
+            val document = withContext(Dispatchers.IO) { vault.readDocument(uri) }
+            val strings = _state.value.strings
+            if (!document.ok) {
+                _state.update {
+                    it.copy(message = document.error ?: strings.audioFailed)
+                }
+                return@launch
+            }
+            val header = StringBuilder()
+            header.append("[").append(document.name).append("]\n")
+            header.append(document.text)
+            attachmentText = header.toString().take(MAX_ATTACHMENT_CHARS)
+            attachmentName = document.name
+            _state.update { it.copy(documentsAttached = 1, message = strings.attached + ": " + document.name) }
+        }
+    }
+
+    fun clearAttachment() {
+        attachmentText = null
+        attachmentName = null
+        _state.update { it.copy(documentsAttached = 0) }
+    }
+
+    fun send(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || _state.value.assistantBusy) return
+        if (!_state.value.aiEnabled) return
+        val language = _state.value.language
+        val webEnabled = _state.value.webEnabled
+
+        val document = attachmentText
+        attachmentText = null
+        attachmentName = null
+
+        val userEntry = ChatEntry(
+            id = nextEntryId++,
+            role = ChatRole.USER,
+            text = if (document == null) trimmed else "$trimmed\n\n---\n$document"
+        )
+        val answerId = nextEntryId++
+        val history = _state.value.chat
+            .filter { it.role == ChatRole.USER || (it.role == ChatRole.ASSISTANT && !it.failed) }
+            .map { entry ->
+                AiMessage(
+                    role = if (entry.role == ChatRole.USER) "user" else "assistant",
+                    content = entry.text
+                )
+            } + AiMessage("user", userEntry.text)
+
+        _state.update {
+            it.copy(
+                chat = it.chat + userEntry + ChatEntry(answerId, ChatRole.ASSISTANT, "", streaming = true),
+                status = AiStatus.LOADING,
+                activeTool = null,
+                documentsAttached = 0
+            )
+        }
+
+        answerJob = viewModelScope.launch {
+            engine.answer(history, language, webEnabled) { event -> onAiEvent(answerId, event) }
+        }
+    }
+
+    private fun onAiEvent(answerId: Long, event: AiEvent) {
+        when (event) {
+            AiEvent.LoadingModel -> {
+                updateEntry(answerId) { it.copy(streaming = true) }
+                _state.update { it.copy(status = AiStatus.LOADING, modelName = engine.loadedModelName()) }
+            }
+            is AiEvent.Token -> {
+                updateEntry(answerId) { entry -> entry.copy(text = entry.text + event.text, failed = false) }
+                _state.update { it.copy(status = AiStatus.STREAMING) }
+            }
+            is AiEvent.ToolStarted -> {
+                _state.update { it.copy(status = AiStatus.TOOL, activeTool = event.tool) }
+                val toolId = nextEntryId++
+                _state.update {
+                    it.copy(
+                        chat = it.chat + ChatEntry(
+                            id = toolId,
+                            role = ChatRole.TOOL,
+                            text = "",
+                            tool = event.tool
+                        )
+                    )
+                }
+            }
+            is AiEvent.ToolFinished -> {
+                _state.update { it.copy(status = AiStatus.STREAMING, activeTool = null) }
+                _state.update { current ->
+                    val lastTool = current.chat.indexOfLast { it.role == ChatRole.TOOL }
+                    if (lastTool < 0) return@update current
+                    val entries = current.chat.toMutableList()
+                    entries[lastTool] = entries[lastTool].copy(
+                        text = if (event.ok) "ok" else "failed",
+                        notePath = event.notePath
+                    )
+                    current.copy(chat = entries)
+                }
+            }
+            is AiEvent.NoteChanged -> refresh()
+            is AiEvent.Done -> {
+                updateEntry(answerId) {
+                    it.copy(text = it.text.trim().ifEmpty { event.text.trim() }, streaming = false, elapsedMillis = event.elapsedMillis)
+                }
+                _state.update { it.copy(status = AiStatus.IDLE, activeTool = null) }
+            }
+            is AiEvent.Failed -> {
+                val strings = _state.value.strings
+                val message = when (event.reason) {
+                    AiEvent.Reason.ENGINE_MISSING -> strings.engineMissing
+                    AiEvent.Reason.MODEL_MISSING -> strings.modelMissing
+                    AiEvent.Reason.MODEL_LOAD_FAILED -> strings.modelLoadFailed
+                    AiEvent.Reason.CONTEXT_FULL -> strings.contextFull
+                    AiEvent.Reason.GENERATION_FAILED -> strings.generationFailed
+                }
+                updateEntry(answerId) { it.copy(text = message, streaming = false, failed = true) }
+                _state.update { it.copy(status = AiStatus.IDLE, activeTool = null) }
+            }
+            AiEvent.Unloaded -> _state.update { it.copy(status = AiStatus.IDLE, modelName = null) }
+        }
+    }
+
+    private fun updateEntry(id: Long, transform: (ChatEntry) -> ChatEntry) {
+        _state.update { current ->
+            val index = current.chat.indexOfFirst { it.id == id }
+            if (index < 0) return@update current
+            val entries = current.chat.toMutableList()
+            entries[index] = transform(entries[index])
+            current.copy(chat = entries)
+        }
+    }
+
+    fun stopAnswering() {
+        engine.cancel()
+    }
+
+    // ------------------------------------------------------------------ models
+
+    fun refreshInstalledModels() {
+        _state.update {
+            it.copy(
+                installedModels = models.files().map { file -> file.name },
+                modelName = models.file(settings.llamaModel)?.name ?: settings.llamaModel,
+                whisperName = models.file(settings.whisperModel)?.name ?: settings.whisperModel,
+                availableRam = availableMemory(getApplication())
+            )
+        }
+    }
+
+    fun loadShop() {
+        if (_state.value.shopLoading) return
+        _state.update { it.copy(shopLoading = true) }
+        viewModelScope.launch {
+            val ram = withContext(Dispatchers.IO) { availableMemory(getApplication()) }
+            val client = HuggingFaceClient()
+            val ranked = withContext(Dispatchers.IO) {
+                runCatching { client.shoppingList(ram) }
+                    .getOrElse { ModelRanker.rank(ModelCatalog.curated(), ram) }
+            }
+            _state.update { it.copy(shop = ranked, shopLoading = false, availableRam = ram) }
+        }
+    }
+
+    fun downloadModel(candidate: ModelCandidate) {
+        if (_state.value.downloads.containsKey(candidate.repoId)) return
+        _state.update { it.copy(downloads = it.downloads + (candidate.repoId to 0f)) }
+        viewModelScope.launch {
+            val result = runCatching {
+                models.download(candidate) { progress ->
+                    _state.update { current ->
+                        current.copy(downloads = current.downloads + (candidate.repoId to progress.fraction))
+                    }
+                }
+            }
+            _state.update { it.copy(downloads = it.downloads - candidate.repoId) }
+            val file = result.getOrNull()
+            if (file == null) {
+                _state.update { it.copy(message = it.strings.downloadFailed) }
+            } else {
+                selectModel(file.name)
+                _state.update { it.copy(message = "${it.strings.installed}: ${file.name}") }
+            }
+            refreshInstalledModels()
+        }
+    }
+
+    fun importModel(uri: Uri) {
+        viewModelScope.launch {
+            val name = vault.displayName(uri) ?: "model.gguf"
+            val file = withContext(Dispatchers.IO) {
+                try {
+                    getApplication<Application>().contentResolver.openInputStream(uri)?.use { input ->
+                        models.importFile(name, input)
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (file == null) {
+                _state.update { it.copy(message = it.strings.modelLoadFailed) }
+                return@launch
+            }
+            selectModel(file.name)
+            refreshInstalledModels()
+            _state.update { it.copy(message = "${it.strings.installed}: ${file.name}") }
+        }
+    }
+
+    fun deleteModel(name: String) {
+        viewModelScope.launch {
+            if (engine.loadedModelName() == name) engine.unload()
+            withContext(Dispatchers.IO) { models.delete(name) }
+            if (settings.llamaModel == name) settings.llamaModel = null
+            if (settings.whisperModel == name) settings.whisperModel = null
+            refreshInstalledModels()
+        }
+    }
+
+    fun selectModel(name: String) {
+        if (name.endsWith(".bin", true)) {
+            settings.whisperModel = name
+        } else {
+            if (engine.loadedModelName() != name) engine.unload()
+            settings.llamaModel = name
+        }
+        refreshInstalledModels()
+        _state.update { it.copy(modelName = settings.llamaModel) }
+    }
+
+    fun unloadModel() {
+        viewModelScope.launch(Dispatchers.IO) { engine.unload() }
+        _state.update { it.copy(modelName = null, message = it.strings.unloaded) }
+    }
+
+    fun setWhisperLanguage(code: String) {
+        settings.whisperLanguage = code
+        _state.update { it.copy(whisperLanguage = code) }
+    }
+
+    // ------------------------------------------------------------------ voice
+
+    fun transcribeVoice(uri: Uri) {
+        if (_state.value.voice.running) return
+        val whisperModel = models.file(settings.whisperModel) ?: models.firstWhisperModel()
+        if (whisperModel == null || !WhisperBridge.available()) {
+            _state.update { it.copy(message = it.strings.whisperMissing) }
+            return
+        }
+        _state.update { it.copy(voice = VoiceState(running = true, stage = VoiceState.Stage.DECODING)) }
+        viewModelScope.launch {
+            val decoded = withContext(Dispatchers.IO) { audio.decode(uri) }
+            if (decoded == null || decoded.samples.isEmpty()) {
+                failVoice(_state.value.strings.audioFailed)
+                return@launch
+            }
+            _state.update { it.copy(voice = it.voice.copy(stage = VoiceState.Stage.TRANSCRIBING)) }
+            val transcript = withContext(Dispatchers.IO) {
+                val handle = WhisperBridge.load(whisperModel.absolutePath)
+                if (handle == 0L) return@withContext ""
+                try {
+                    val threads = (Runtime.getRuntime().availableProcessors() - 1).coerceIn(2, 6)
+                    val raw = WhisperBridge.transcribe(handle, decoded.samples, settings.whisperLanguage, threads)
+                    WhisperBridge.splitResult(raw).second
+                } finally {
+                    WhisperBridge.free(handle)
+                }
+            }
+            if (transcript.isBlank()) {
+                failVoice(_state.value.strings.audioFailed)
+                return@launch
+            }
+            _state.update { it.copy(voice = it.voice.copy(text = transcript, stage = VoiceState.Stage.SUMMARISING)) }
+
+            val notePath = withContext(Dispatchers.IO) { saveVoiceNote(transcript) }
+            _state.update {
+                it.copy(
+                    voice = VoiceState(
+                        running = false,
+                        stage = VoiceState.Stage.DONE,
+                        text = transcript,
+                        notePath = notePath
+                    ),
+                    message = if (notePath != null) it.strings.summarySaved else null
+                )
+            }
+            refresh()
+        }
+    }
+
+    private fun failVoice(message: String) {
+        _state.update {
+            it.copy(voice = VoiceState(running = false, stage = VoiceState.Stage.FAILED), message = message)
+        }
+    }
+
+    /**
+     * Writes the transcript and, when a model is available, a short summary.
+     * The transcript is always kept — a model that fails to summarise must not
+     * cost the user the words they recorded.
+     */
+    private fun saveVoiceNote(transcript: String): String? {
+        val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+        val body = StringBuilder()
+        body.append("# ").append(stamp).append(" voice memo\n\n")
+        val summary = summarise(transcript)
+        if (summary != null) {
+            body.append("## Summary\n\n").append(summary).append("\n\n")
+        }
+        body.append("## Transcript\n\n").append(transcript).append('\n')
+        return vault.create("Voice memo $stamp", null)?.let { created ->
+            vault.save(created.path, body.toString())?.path
+        }
+    }
+
+    private fun summarise(transcript: String): String? {
+        if (!_state.value.aiEnabled || !LlamaBridge.available()) return null
+        val file = models.file(settings.llamaModel) ?: models.firstModel() ?: return null
+        val handle = LlamaBridge.load(file.absolutePath, 2048, 4, 512)
+        if (handle == 0L) return null
+        return try {
+            val prompt = LlamaBridge.formatChat(
+                handle,
+                listOf(
+                    "system" to "Summarise the transcript in at most four short lines, in the transcript's language. Facts only, no preamble.",
+                    "user" to transcript.take(6000)
+                ),
+                addAssistant = true
+            )
+            val out = LlamaBridge.generate(handle, prompt, 220, 0.3f, 0.9f, object : LlamaBridge.TokenSink {
+                override fun onToken(piece: String): Boolean = true
+            })
+            out.takeUnless { it.startsWith("\u0001") }?.trim()?.ifBlank { null }
+        } catch (_: Exception) {
+            null
+        } finally {
+            LlamaBridge.free(handle)
+        }
+    }
+
+    // ------------------------------------------------------------------ housekeeping
+
+    override fun onCleared() {
+        engine.unload()
+        super.onCleared()
+    }
+
+    private fun availableMemory(context: Context): Long {
+        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val info = ActivityManager.MemoryInfo()
+        manager.getMemoryInfo(info)
+        return info.availMem
+    }
+
+    companion object {
+        const val MAX_ATTACHMENT_CHARS = 12_000
+    }
+}

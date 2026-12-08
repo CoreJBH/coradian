@@ -30,9 +30,11 @@ class LinkIndex(
             if (notes.isEmpty()) return EMPTY
 
             val byTitle = LinkedHashMap<String, String>()
+            val byPath = LinkedHashMap<String, String>()
             val byFile = LinkedHashMap<String, String>()
             notes.forEach { note ->
                 byTitle.putIfAbsent(NoteKeys.normalize(note.title), note.id)
+                byPath.putIfAbsent(NoteKeys.pathKey(note.path), note.id)
                 byFile.putIfAbsent(NoteKeys.fileKey(note.fileName), note.id)
             }
 
@@ -45,7 +47,9 @@ class LinkIndex(
                 val targets = LinkedHashMap<String, String?>() // display target -> resolved id
                 WikiLinks.targetsIn(note.content).forEach { target ->
                     val key = NoteKeys.normalize(target)
-                    val resolved = byTitle[key] ?: byFile[key.replace('-', ' ').replace('_', ' ')]
+                    val resolved = byPath[NoteKeys.pathKey(target)]
+                        ?: byTitle[key]
+                        ?: byFile[key.replace('-', ' ').replace('_', ' ')]
                     targets[target] = resolved
                 }
 

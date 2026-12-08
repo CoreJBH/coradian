@@ -12,23 +12,23 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 /**
- * Moving notes in and out of the vault without a server.
+ * Moving a vault in and out without a server.
  *
- * Export writes the vault as a flat ZIP of `.md` files; import reads a ZIP of
- * `.md` files or a single `.md` file. Both are plain `java.util.zip`, so the
- * files a user gets back are readable by any other tool, and nothing is
- * transformed on the way through.
+ * Export writes the whole tree as one ZIP, with each note at its vault-relative
+ * path, so folders survive a round trip and any other tool can still read the
+ * files. Import reads a ZIP of `.md` files (flat or nested) or a single `.md`.
  *
- * Import is deliberately cautious with names and sizes: entry paths that could
- * escape the vault (`..`, absolute paths, drive letters) are skipped rather
- * than normalised, and an entry larger than [MAX_ENTRY_BYTES] or a ZIP larger
- * than [MAX_TOTAL_BYTES] stops there. A failed import leaves the vault as it
- * was; there is no half-imported state to clean up.
+ * Import is deliberately cautious: entry paths that could escape the vault
+ * (`..`, absolute paths, drive letters, control characters) are skipped rather
+ * than normalised, an entry larger than [MAX_ENTRY_BYTES] or an archive larger
+ * than [MAX_TOTAL_BYTES] stops the import, and a name that already exists gets a
+ * numeric suffix instead of overwriting. Both are plain `java.util.zip`, so the
+ * behaviour is covered by JVM tests.
  */
 object VaultArchive {
 
-    const val MAX_ENTRY_BYTES: Long = 4L * 1024 * 1024
-    const val MAX_TOTAL_BYTES: Long = 32L * 1024 * 1024
+    const val MAX_ENTRY_BYTES: Long = 8L * 1024 * 1024
+    const val MAX_TOTAL_BYTES: Long = 64L * 1024 * 1024
 
     data class ImportResult(
         val imported: List<String> = emptyList(),
@@ -39,17 +39,15 @@ object VaultArchive {
 
     // ------------------------------------------------------------------ export
 
-    /** Writes every `.md` file in [root] as one ZIP; returns how many were written. */
+    /** Writes every `.md` file below [root] as one ZIP; returns how many were written. */
     fun exportZip(root: File, out: File): Int {
         out.parentFile?.mkdirs()
-        val files = root.listFiles { file -> file.isFile && file.name.endsWith(".md", ignoreCase = true) }
-            ?.sortedBy { it.name.lowercase() }
-            ?: emptyList()
+        val files = collectMarkdown(root).sortedBy { it.pathTo(root).lowercase() }
         var count = 0
         ZipOutputStream(BufferedOutputStream(FileOutputStream(out))).use { zip ->
             zip.setLevel(6)
             files.forEach { file ->
-                val entry = ZipEntry(file.name)
+                val entry = ZipEntry(file.pathTo(root))
                 entry.time = file.lastModified()
                 zip.putNextEntry(entry)
                 FileInputStream(file).use { input -> input.copyTo(zip) }
@@ -58,6 +56,18 @@ object VaultArchive {
             }
         }
         return count
+    }
+
+    private fun collectMarkdown(dir: File, depth: Int = 0): List<File> {
+        if (depth > VaultStore.MAX_DEPTH) return emptyList()
+        val entries = dir.listFiles() ?: return emptyList()
+        val out = ArrayList<File>()
+        entries.forEach { entry ->
+            if (entry.name.startsWith(".")) return@forEach
+            if (entry.isDirectory) out += collectMarkdown(entry, depth + 1)
+            else if (entry.name.endsWith(".md", ignoreCase = true)) out += entry
+        }
+        return out
     }
 
     // ------------------------------------------------------------------ import
@@ -92,7 +102,7 @@ object VaultArchive {
                         input.closeEntry()
                         continue
                     }
-                    if (unsafeName(name)) {
+                    if (!isSafeEntryName(name)) {
                         skipped += name
                         input.closeEntry()
                         continue
@@ -138,27 +148,48 @@ object VaultArchive {
 
     // ------------------------------------------------------------------ helpers
 
-    private fun writeImported(target: File, entryName: String, text: String): String {
-        val base = File(entryName.replace('\\', '/')).name
-        val stem = base.removeSuffix(".md").removeSuffix(".MD")
-        val clean = VaultStore.sanitizeFileStem(stem.ifBlank { "Imported" })
-        var candidate = "$clean.md"
-        var counter = 2
-        while (File(target, candidate).exists()) {
-            candidate = "$clean-$counter.md"
-            counter++
-        }
-        File(target, candidate).writeText(text, Charsets.UTF_8)
-        return candidate
+    /**
+     * True when an entry name stays inside the vault.
+     *
+     * Traversal, absolute paths, drive letters and control characters are
+     * refused; characters that are merely unwritable on some filesystem (`:`,
+     * `*`, `?`) are not traversal and are sanitised by [writeImported] instead,
+     * so a ZIP made on Windows still imports.
+     */
+    fun isSafeEntryName(name: String): Boolean {
+        val normalized = name.replace('\\', '/').trim()
+        if (normalized.isEmpty() || normalized.length > VaultStore.MAX_PATH_CHARS) return false
+        if (normalized.startsWith("/")) return false
+        if (normalized.length > 1 && normalized[1] == ':') return false
+        if (normalized.any { it.code in 0..31 || it.code == 127 }) return false
+        val segments = normalized.split('/').filter { it.isNotEmpty() }
+        if (segments.isEmpty() || segments.size > VaultStore.MAX_DEPTH) return false
+        return segments.none { it == "." || it == ".." }
     }
 
-    private fun unsafeName(name: String): Boolean {
-        val normalized = name.replace('\\', '/')
-        if (normalized.startsWith("/")) return true
-        if (normalized.length > 1 && normalized[1] == ':') return true
-        val segments = normalized.split('/')
-        if (segments.any { it == ".." || it == "." }) return true
-        return normalized.any { it.code in 0..31 }
+    /**
+     * Writes [text] at [entryPath] below [target], creating parent folders.
+     * The name is sanitised per segment and de-duplicated with `-2`, `-3`, …
+     */
+    private fun writeImported(target: File, entryPath: String, text: String): String {
+        val segments = entryPath.replace('\\', '/').split('/').filter { it.isNotEmpty() }
+        val rawName = segments.lastOrNull() ?: "Imported.md"
+        val stem = rawName.removeSuffix(".md").removeSuffix(".MD")
+        val cleanName = VaultStore.sanitizeFileStem(stem.ifBlank { "Imported" })
+        val folderSegments = segments.dropLast(1).map { VaultStore.sanitizeFileStem(it) }
+            .filter { it.isNotBlank() && it != "Untitled" }
+        val folderPath = folderSegments.joinToString("/")
+        val folder = if (folderPath.isEmpty()) target else File(target, folderPath)
+        folder.mkdirs()
+
+        var candidate = "$cleanName.md"
+        var counter = 2
+        while (File(folder, candidate).exists()) {
+            candidate = "$cleanName-$counter.md"
+            counter++
+        }
+        File(folder, candidate).writeText(text, Charsets.UTF_8)
+        return if (folderPath.isEmpty()) candidate else "$folderPath/$candidate"
     }
 
     private fun readCapped(input: InputStream, cap: Long): ByteArray? {
