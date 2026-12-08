@@ -47,7 +47,12 @@ ExternalProject_Add(coradian_llama_engine
     BUILD_BYPRODUCTS "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/libcoradian_llama.so"
     INSTALL_COMMAND ""
     UPDATE_COMMAND ""
-    BUILD_ALWAYS OFF
+    # The engine's own tree is a dependency, not a one-time step: a Gradle
+    # native build re-enters `cmake --build` every time, and Ninja inside then
+    # rebuilds only what changed. With this OFF, editing llama/ or whisper/
+    # left the stamp file in place and the packaging step reused the previous
+    # libcoradian_*.so, which is exactly how a stale engine gets shipped.
+    BUILD_ALWAYS ON
 )
 
 ExternalProject_Add(coradian_whisper_engine
@@ -60,7 +65,7 @@ ExternalProject_Add(coradian_whisper_engine
     BUILD_BYPRODUCTS "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/libcoradian_whisper.so"
     INSTALL_COMMAND ""
     UPDATE_COMMAND ""
-    BUILD_ALWAYS OFF
+    BUILD_ALWAYS ON
 )
 
 add_custom_target(coradian_native ALL

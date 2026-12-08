@@ -43,6 +43,8 @@ data class ChatEntry(
     val role: ChatRole,
     val text: String,
     val streaming: Boolean = false,
+    /** The model is inside its reasoning block: show the mark, not the words. */
+    val thinking: Boolean = false,
     val tool: String? = null,
     val notePath: String? = null,
     val elapsedMillis: Long? = null,
@@ -372,7 +374,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         _state.update {
             it.copy(
                 chat = it.chat + userEntry + ChatEntry(answerId, ChatRole.ASSISTANT, "", streaming = true),
-                status = AiStatus.LOADING,
+                status = AiStatus.THINKING,
                 activeTool = null,
                 documentsAttached = 0
             )
@@ -392,6 +394,10 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
             is AiEvent.Token -> {
                 updateEntry(answerId) { entry -> entry.copy(text = entry.text + event.text, failed = false) }
                 _state.update { it.copy(status = AiStatus.STREAMING) }
+            }
+            is AiEvent.Thinking -> {
+                updateEntry(answerId) { it.copy(thinking = event.active) }
+                if (event.active) _state.update { it.copy(status = AiStatus.THINKING) }
             }
             is AiEvent.ToolStarted -> {
                 _state.update { it.copy(status = AiStatus.TOOL, activeTool = event.tool) }
@@ -422,10 +428,22 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
             }
             is AiEvent.NoteChanged -> refresh()
             is AiEvent.Done -> {
+                val emptyAnswer = _state.value.strings.emptyAnswer
                 updateEntry(answerId) {
-                    it.copy(text = it.text.trim().ifEmpty { event.text.trim() }, streaming = false, elapsedMillis = event.elapsedMillis)
+                    it.copy(
+                        text = it.text.trim().ifEmpty { event.text.trim() }.ifEmpty { emptyAnswer },
+                        streaming = false,
+                        thinking = false,
+                        elapsedMillis = event.elapsedMillis
+                    )
                 }
-                _state.update { it.copy(status = AiStatus.IDLE, activeTool = null) }
+                _state.update {
+                    it.copy(
+                        status = AiStatus.IDLE,
+                        activeTool = null,
+                        modelName = engine.loadedModelName() ?: it.modelName
+                    )
+                }
             }
             is AiEvent.Failed -> {
                 val strings = _state.value.strings
@@ -445,7 +463,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
                     AiEvent.Reason.CONTEXT_FULL -> strings.contextFull
                     AiEvent.Reason.GENERATION_FAILED -> strings.generationFailed
                 }
-                updateEntry(answerId) { it.copy(text = message, streaming = false, failed = true) }
+                updateEntry(answerId) { it.copy(text = message, streaming = false, thinking = false, failed = true) }
                 _state.update { it.copy(status = AiStatus.IDLE, activeTool = null) }
             }
             AiEvent.Unloaded -> _state.update { it.copy(status = AiStatus.IDLE, modelName = null) }

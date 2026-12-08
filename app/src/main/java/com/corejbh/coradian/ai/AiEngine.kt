@@ -21,6 +21,14 @@ sealed interface AiEvent {
     /** Visible text arrived. */
     data class Token(val text: String) : AiEvent
 
+    /**
+     * The model went into (or came out of) its reasoning block. No text is
+     * shown for that part of the turn; the screen draws the turning mark
+     * instead, so the user sees the phone thinking rather than a wall of
+     * reasoning.
+     */
+    data class Thinking(val active: Boolean) : AiEvent
+
     data class ToolStarted(val tool: String) : AiEvent
 
     data class ToolFinished(val tool: String, val ok: Boolean, val notePath: String? = null) : AiEvent
@@ -175,12 +183,14 @@ class AiEngine(
         onEvent: (AiEvent) -> Unit
     ) = generationLock.withLock {
         cancelled = false
+        // Say "loading the model" only when there is a model to load: after the
+        // first question the wait is prefill, and the chat line says thinking.
+        if (!isLoaded()) onEvent(AiEvent.LoadingModel)
         val loadFailure = load()
         if (loadFailure != null) {
             onEvent(AiEvent.Failed(loadFailure, detailFor(loadFailure)))
             return@withLock
         }
-        onEvent(AiEvent.LoadingModel)
 
         val activeHandle = handle
         if (activeHandle == 0L) {
@@ -204,15 +214,21 @@ class AiEngine(
         val usedTools = ArrayList<String>()
         val startedAt = System.currentTimeMillis()
         var final = ""
+        // A reasoning model is told to start its answer, not a thought: the
+        // prompt closes the block before the first token (see [ThinkingMode]).
+        val reasoningModel = ThinkingMode.reasons(inspectedArch, loadedPath?.let { File(it).name })
 
         withContext(Dispatchers.IO) {
             repeat(MAX_TOOL_ROUNDS + 1) { round ->
                 if (cancelled) return@withContext
                 val fitted = fitConversation(activeHandle, conversation, reservedTokens = MAX_NEW_TOKENS)
-                val prompt = LlamaBridge.formatChat(
-                    activeHandle,
-                    fitted.map { it.role to it.content },
-                    addAssistant = true
+                val prompt = ThinkingMode.prepare(
+                    LlamaBridge.formatChat(
+                        activeHandle,
+                        fitted.map { it.role to it.content },
+                        addAssistant = true
+                    ),
+                    reasoningModel
                 )
                 if (prompt.isBlank()) {
                     onEvent(AiEvent.Failed(AiEvent.Reason.GENERATION_FAILED))
@@ -220,13 +236,24 @@ class AiEngine(
                 }
 
                 val gate = TagStreamFilter()
+                // A thinking template may already have opened the reasoning
+                // block in the prompt; the answer then starts mid-block.
+                val startInsideThink = prompt.trimEnd().endsWith(ThinkFilter.OPEN)
+                val think = ThinkFilter(startInsideThink)
                 val raw = StringBuilder()
                 val streamed = StringBuilder()
+                var thinking = think.thinking
+                if (thinking) onEvent(AiEvent.Thinking(true))
                 val sink = object : LlamaBridge.TokenSink {
                     override fun onToken(piece: String): Boolean {
                         if (cancelled) return false
                         raw.append(piece)
-                        val visible = gate.push(piece)
+                        val outsideThink = think.push(piece)
+                        if (think.thinking != thinking) {
+                            thinking = think.thinking
+                            onEvent(AiEvent.Thinking(thinking))
+                        }
+                        val visible = gate.push(outsideThink)
                         if (visible.isNotEmpty()) {
                             streamed.append(visible)
                             onEvent(AiEvent.Token(visible))
@@ -238,7 +265,7 @@ class AiEngine(
                 val result = LlamaBridge.generate(
                     activeHandle, prompt, MAX_NEW_TOKENS, TEMPERATURE, TOP_P, sink
                 )
-                val tail = gate.flush()
+                val tail = gate.push(think.flush()) + gate.flush()
                 if (tail.isNotEmpty()) {
                     streamed.append(tail)
                     onEvent(AiEvent.Token(tail))
@@ -257,8 +284,11 @@ class AiEngine(
                 }
 
                 val text = raw.toString()
+                // The transcript keeps the reasoning for the model's own
+                // context; everything the user sees is the answer outside it.
+                val visibleAll = ThinkFilter.strip(text, startInsideThink)
                 val call = ToolCallParser.parse(text)
-                val visibleText = ToolCallParser.textBeforeTool(text).trim()
+                val visibleText = ToolCallParser.textBeforeTool(visibleAll).trim()
 
                 if (call == null) {
                     final = visibleText
@@ -334,7 +364,13 @@ class AiEngine(
 
     companion object {
         const val CONTEXT_SIZE = 4096
-        const val MAX_NEW_TOKENS = 512
+
+        /**
+         * Room for an answer that uses a tool and then writes the reply in the
+         * same turn. At 512 a long answer was cut off mid-sentence, and before
+         * thinking was closed it was spent entirely on reasoning.
+         */
+        const val MAX_NEW_TOKENS = 1024
         const val MAX_TOOL_ROUNDS = 3
         const val TEMPERATURE = 0.6f
         const val TOP_P = 0.95f

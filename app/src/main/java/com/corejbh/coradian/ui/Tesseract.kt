@@ -18,6 +18,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlin.math.PI
 import kotlin.math.cos
@@ -160,17 +161,24 @@ private const val WORKING_DRIFT = 0.34f
  * the glow breathes, so the screen says "the phone is thinking" without the mark
  * ever spinning. Between turns the drift continues at [IDLE_DRIFT], which is
  * what makes the home screen feel alive instead of frozen.
+ *
+ * [stroke] is the pen weight of the near ends of the struts. A hairline on a
+ * black field: at 1.9.dp the mark read as a heavy, glowing cage rather than the
+ * drawing it is, so the welcome mark is 1.05.dp and the small marks in the
+ * conversation are thinner still. [glow] adds the halo; the mini marks turn it
+ * off, because a halo the size of a fingertip is just blur.
  */
 @Composable
 fun Tesseract(
     modifier: Modifier = Modifier,
     working: Boolean = false,
-    glow: Boolean = true
+    glow: Boolean = true,
+    stroke: Dp = 1.05.dp
 ) {
     var angle by remember { mutableFloatStateOf(0.62f) }
     var breathing by remember { mutableFloatStateOf(0f) }
     val active = rememberUpdatedState(working)
-    val strokeDp = with(LocalDensity.current) { 1.9.dp.toPx() }
+    val strokePx = with(LocalDensity.current) { stroke.toPx() }
 
     LaunchedEffect(Unit) {
         var last = withFrameMillis { it }
@@ -186,7 +194,7 @@ fun Tesseract(
     }
 
     Canvas(modifier) {
-        drawTesseract(angle, strokeDp, glow, breathing)
+        drawTesseract(angle, strokePx, glow, breathing)
     }
 }
 
@@ -207,7 +215,7 @@ private fun DrawScope.drawTesseract(
     if (glow) {
         drawCircle(
             brush = Brush.radialGradient(
-                colors = listOf(TesseractInk.Near.copy(alpha = 0.05f), Color.Transparent),
+                colors = listOf(TesseractInk.Near.copy(alpha = 0.03f), Color.Transparent),
                 center = center,
                 radius = radius * 1.6f
             ),
@@ -223,17 +231,17 @@ private fun DrawScope.drawTesseract(
     depthOrdered.forEach { (depth, a, b) ->
         val t = ((depth + 1.2f) / 2.4f).coerceIn(0f, 1f)
         val color = lerp(TesseractInk.Far, TesseractInk.Near, t)
-        val alpha = (0.75f + 0.20f * t) * pulse
-        val width = strokePx * (0.85f + 0.45f * t)
+        val alpha = (0.66f + 0.22f * t) * pulse
+        val width = strokePx * (0.90f + 0.35f * t)
         val start = points[a].first
         val end = points[b].first
 
         if (glow && t > 0.45f) {
             drawLine(
-                color = color.copy(alpha = alpha * 0.22f),
+                color = color.copy(alpha = alpha * 0.12f),
                 start = start,
                 end = end,
-                strokeWidth = width * 3.4f,
+                strokeWidth = width * 3.2f,
                 cap = StrokeCap.Round
             )
         }
@@ -254,16 +262,16 @@ private fun DrawScope.drawTesseract(
         if (glow) {
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(TesseractInk.Near.copy(alpha = 0.22f * t * pulse), Color.Transparent),
+                    colors = listOf(TesseractInk.Near.copy(alpha = 0.12f * t * pulse), Color.Transparent),
                     center = offset,
-                    radius = dot * 5f
+                    radius = dot * 4.5f
                 ),
-                radius = dot * 5f,
+                radius = dot * 4.5f,
                 center = offset
             )
         }
         drawCircle(
-            color = lerp(TesseractInk.Far, TesseractInk.Near, t).copy(alpha = (0.70f + 0.25f * t) * pulse),
+            color = lerp(TesseractInk.Far, TesseractInk.Near, t).copy(alpha = (0.60f + 0.28f * t) * pulse),
             radius = dot,
             center = offset
         )

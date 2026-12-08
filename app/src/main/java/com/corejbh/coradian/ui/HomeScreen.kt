@@ -43,6 +43,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.corejbh.coradian.data.Note
@@ -186,40 +187,37 @@ private fun Hero(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Box(Modifier.size(176.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(108.dp), contentAlignment = Alignment.Center) {
             Tesseract(Modifier.fillMaxSize(), working = working)
         }
-        Spacer(Modifier.height(30.dp))
+        Spacer(Modifier.height(26.dp))
+        // One line under the mark: the welcome, or what the model is doing. The
+        // status used to be printed twice while a model was loading.
         if (working) {
             Text(
-                state.strings.loadingModel,
-                style = TextStyle(fontFamily = Mono, fontSize = 15.sp, letterSpacing = 0.3.sp),
+                statusLine(state),
+                style = TextStyle(fontFamily = Mono, fontSize = 14.sp, letterSpacing = 0.3.sp),
                 color = Ink.Cyan
             )
         } else {
             Typewriter(
                 text = state.strings.welcome,
                 type = typeWelcome,
-                style = TextStyle(fontFamily = Mono, fontSize = 15.sp, letterSpacing = 0.3.sp),
+                style = TextStyle(fontFamily = Mono, fontSize = 14.sp, letterSpacing = 0.3.sp),
                 color = Ink.Cyan,
                 onFinished = onWelcomeTyped
             )
         }
-        Spacer(Modifier.height(12.dp))
-        Text(
-            when (state.status) {
-                AiStatus.LOADING -> state.strings.loadingModel
-                AiStatus.THINKING -> state.strings.thinking
-                AiStatus.STREAMING -> state.strings.streaming
-                AiStatus.TOOL -> state.activeTool?.let { toolLabel(state, it) } ?: state.strings.thinking
-                AiStatus.IDLE -> ""
-            },
-            style = LabelStyle,
-            color = Ink.Dim
-        )
-        Spacer(Modifier.height(18.dp))
-        Spacer(Modifier.height(1.dp))
     }
+}
+
+/** What the model is doing, in the user's language. */
+private fun statusLine(state: CoradianUiState): String = when (state.status) {
+    AiStatus.LOADING -> state.strings.loadingModel
+    AiStatus.THINKING -> state.strings.thinking
+    AiStatus.STREAMING -> state.strings.streaming
+    AiStatus.TOOL -> state.activeTool?.let { toolLabel(state, it) } ?: state.strings.thinking
+    AiStatus.IDLE -> ""
 }
 
 /**
@@ -297,8 +295,11 @@ private fun UserBubble(entry: ChatEntry) {
 @Composable
 private fun AssistantBlock(entry: ChatEntry, state: CoradianUiState) {
     Column(Modifier.fillMaxWidth()) {
-        if (entry.text.isBlank() && entry.streaming) {
-            ThreeDots()
+        if (entry.streaming && entry.text.isBlank()) {
+            // The model has the question and has not said anything yet: the
+            // mark turns here instead of three dots, and nothing of the raw
+            // reasoning is shown.
+            ThinkingLine(state, entry.thinking)
         } else {
             Text(
                 entry.text.trim(),
@@ -306,8 +307,8 @@ private fun AssistantBlock(entry: ChatEntry, state: CoradianUiState) {
                 color = if (entry.failed) Ink.Muted else Ink.Cyan
             )
             if (entry.streaming) {
-                Spacer(Modifier.height(6.dp))
-                Box(Modifier.width(7.dp).height(14.dp).background(Ink.Cyan))
+                Spacer(Modifier.height(8.dp))
+                SpeakingLine(state)
             }
             entry.elapsedMillis?.let { elapsed ->
                 Spacer(Modifier.height(8.dp))
@@ -361,13 +362,45 @@ private fun toolLabel(state: CoradianUiState, tool: String): String {
     }
 }
 
+/**
+ * The same 4D mark as the home screen, at conversation size.
+ *
+ * 26.dp of hypercube is a real tesseract - sixteen corners, thirty-two struts -
+ * with a thinner pen and no halo, because the halo at this size is only blur.
+ * It is what sits where the answer will be while the model is working.
+ */
 @Composable
-private fun ThreeDots() {
-    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-        repeat(3) { index ->
-            val alpha = 0.35f + 0.22f * index
-            Box(Modifier.size(6.dp).background(Ink.Cyan.copy(alpha = alpha), RoundedCornerShape(3.dp)))
-        }
+private fun MiniTesseract(working: Boolean, size: Dp = 26.dp) {
+    Box(Modifier.size(size), contentAlignment = Alignment.Center) {
+        Tesseract(Modifier.fillMaxSize(), working = working, glow = false, stroke = 0.85.dp)
+    }
+}
+
+/** Thinking: the mark turns, and one quiet word says why. */
+@Composable
+private fun ThinkingLine(state: CoradianUiState, thinking: Boolean) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        MiniTesseract(working = true)
+        Spacer(Modifier.width(10.dp))
+        Text(
+            if (state.status == AiStatus.LOADING && !thinking) state.strings.loadingModel else state.strings.thinking,
+            style = MetaStyle.copy(fontSize = 11.sp, letterSpacing = 0.6.sp),
+            color = Ink.CyanDeep
+        )
+    }
+}
+
+/** Speaking: the answer streams in, and the mark keeps turning under it. */
+@Composable
+private fun SpeakingLine(state: CoradianUiState) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        MiniTesseract(working = true, size = 22.dp)
+        Spacer(Modifier.width(9.dp))
+        Text(
+            state.strings.streaming,
+            style = MetaStyle.copy(fontSize = 9.sp, letterSpacing = 0.8.sp),
+            color = Ink.Dim
+        )
     }
 }
 
