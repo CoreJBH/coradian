@@ -50,6 +50,11 @@ std::string to_string(JNIEnv * env, jstring value) {
  * which would reject a 4-byte sequence and turn Korean split bytes into '?'). */
 jstring to_jstring(JNIEnv * env, const std::string & text) {
     const std::u16string units = coradian::utf8::to_utf16(text);
+    if (units.empty()) {
+        // An empty jchar array is still an array: pass a real address, not null.
+        static const char16_t none = 0;
+        return env->NewString(reinterpret_cast<const jchar *>(&none), 0);
+    }
     return env->NewString(reinterpret_cast<const jchar *>(units.data()),
                           static_cast<jsize>(units.size()));
 }
