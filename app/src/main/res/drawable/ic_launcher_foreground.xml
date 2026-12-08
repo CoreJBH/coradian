@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Coradian's mark: two rounded cards, one behind the other, with the gap cut
+    out of the back card so they read as two layers. Drawn on the 108dp adaptive
+    grid, centred, inside the 66dp safe circle.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Back card: cx-24..cx+16, cy-29..cy+21 -->
+    <path
+        android:fillColor="#168296"
+        android:pathData="M36,25 H64 A6,6 0 0 1 70,31 V69 A6,6 0 0 1 64,75 H36 A6,6 0 0 1 30,69 V31 A6,6 0 0 1 36,25 Z" />
+
+    <!-- Cut-out gap: cx-18.2..cx+26.2, cy-23.2..cy+31.2 -->
+    <path
+        android:fillColor="#0B1017"
+        android:pathData="M42.8,30.8 H73.2 A7,7 0 0 1 80.2,37.8 V78.2 A7,7 0 0 1 73.2,85.2 H42.8 A7,7 0 0 1 35.8,78.2 V37.8 A7,7 0 0 1 42.8,30.8 Z" />
+
+    <!-- Front card: cx-16..cx+24, cy-21..cy+29 -->
+    <path
+        android:fillColor="#00D8EB"
+        android:pathData="M44,33 H72 A6,6 0 0 1 78,39 V77 A6,6 0 0 1 72,83 H44 A6,6 0 0 1 38,77 V39 A6,6 0 0 1 44,33 Z" />
+</vector>

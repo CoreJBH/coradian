@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Alpha-only themed icon (Android 13+): the same two cards as one silhouette.
+    The system tints this layer, so it carries no colour of its own.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M36,25 H64 A6,6 0 0 1 70,31 V69 A6,6 0 0 1 64,75 H36 A6,6 0 0 1 30,69 V31 A6,6 0 0 1 36,25 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M44,33 H72 A6,6 0 0 1 78,39 V77 A6,6 0 0 1 72,83 H44 A6,6 0 0 1 38,77 V39 A6,6 0 0 1 44,33 Z" />
+</vector>

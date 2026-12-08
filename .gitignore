@@ -1,0 +1,37 @@
+# Gradle / Android build output
+build/
+.gradle/
+.kotlin/
+captures/
+*.hprof
+local.properties
+.cxx/
+.externalNativeBuild/
+
+# IDE
+.idea/
+*.iml
+.DS_Store
+
+# Build products: APKs are published as release assets, never committed.
+*.apk
+*.aab
+*.apks
+
+# Keystores and signing material (never committed)
+*.jks
+*.keystore
+keystore/
+keystore.properties
+
+# Python tooling
+__pycache__/
+*.pyc
+
+# Native test binaries and JVM crash logs
+scripts/out/
+hs_err_pid*.log
+replay_pid*.log
+
+# Gradle user home artifact from the build host
+\?/

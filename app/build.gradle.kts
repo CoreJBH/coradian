@@ -1,0 +1,202 @@
+import java.util.Properties
+
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+/**
+ * Release signing, fail-closed.
+ *
+ * A release artifact is signed only with a real release key, supplied through
+ * `keystore/keystore.properties` at the repository root (storeFile, storePassword,
+ * keyAlias, keyPassword) or, for a CI checkout, through the environment:
+ *
+ *   CORADIAN_KEYSTORE_FILE, CORADIAN_KEYSTORE_PASSWORD, CORADIAN_KEY_ALIAS,
+ *   CORADIAN_KEY_PASSWORD
+ *
+ * The file is never committed. With none of the values set, a task that writes a
+ * release artifact stops here instead of writing one unsigned: an artifact that
+ * cannot install over the app must not look shippable. The debug key is never
+ * used as a fallback, because an APK signed with it would install over nobody's
+ * app.
+ *
+ * A builder that signs the artifact with its own key asks for an unsigned
+ * artifact explicitly with `-Pcoradian.unsignedRelease=true`. The flag is the
+ * only way a release build runs without signing material; nothing infers it.
+ * Code checks (unit tests, lint, dependency reports) never need the key.
+ */
+val keystorePropertiesFile = rootProject.file("keystore/keystore.properties")
+val keystoreProperties = Properties().apply {
+    if (keystorePropertiesFile.exists()) {
+        keystorePropertiesFile.inputStream().use { load(it) }
+    }
+}
+
+fun signingValue(propertyKey: String, environmentKey: String): String? =
+    keystoreProperties.getProperty(propertyKey)?.takeIf { it.isNotBlank() }
+        ?: System.getenv(environmentKey)?.takeIf { it.isNotBlank() }
+
+val releaseStoreFile = signingValue("storeFile", "CORADIAN_KEYSTORE_FILE")
+val releaseStorePassword = signingValue("storePassword", "CORADIAN_KEYSTORE_PASSWORD")
+val releaseKeyAlias = signingValue("keyAlias", "CORADIAN_KEY_ALIAS")
+val releaseKeyPassword = signingValue("keyPassword", "CORADIAN_KEY_PASSWORD")
+
+val missingReleaseSigning = buildList {
+    if (releaseStoreFile == null) add("storeFile (CORADIAN_KEYSTORE_FILE)")
+    if (releaseStorePassword == null) add("storePassword (CORADIAN_KEYSTORE_PASSWORD)")
+    if (releaseKeyAlias == null) add("keyAlias (CORADIAN_KEY_ALIAS)")
+    if (releaseKeyPassword == null) add("keyPassword (CORADIAN_KEY_PASSWORD)")
+    if (isEmpty() && releaseStoreFile != null && !rootProject.file(releaseStoreFile).isFile) {
+        add("the keystore file at $releaseStoreFile")
+    }
+}
+val hasReleaseKeystore = missingReleaseSigning.isEmpty()
+
+fun taskNeedsReleaseSignature(request: String): Boolean {
+    val task = request.substringAfterLast(':').lowercase()
+    val codeCheck = task.startsWith("lint") || task.startsWith("test") ||
+        task.startsWith("connected") || task.startsWith("dependencies") ||
+        task.startsWith("dependency") || task == "tasks" || task == "help"
+    if (codeCheck) return false
+    return task.contains("release") || task in setOf(
+        "assemble", "bundle", "build", "install", "publish", "package", "sign"
+    )
+}
+
+val unsignedReleaseRequested =
+    providers.gradleProperty("coradian.unsignedRelease").orNull?.equals("true", ignoreCase = true) == true
+
+if (!hasReleaseKeystore && !unsignedReleaseRequested &&
+    gradle.startParameter.taskNames.any { taskNeedsReleaseSignature(it) }
+) {
+    throw GradleException(
+        "Release signing is not configured (missing: ${missingReleaseSigning.joinToString(", ")}). " +
+            "Put storeFile, storePassword, keyAlias and keyPassword in " +
+            "keystore/keystore.properties, or set CORADIAN_KEYSTORE_FILE, " +
+            "CORADIAN_KEYSTORE_PASSWORD, CORADIAN_KEY_ALIAS and " +
+            "CORADIAN_KEY_PASSWORD. A release build is not produced unsigned, and " +
+            "never with the debug key; a builder that signs the artifact with its " +
+            "own key passes -Pcoradian.unsignedRelease=true."
+    )
+}
+
+android {
+    namespace = "com.corejbh.coradian"
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId = "com.corejbh.coradian"
+        minSdk = 26
+        targetSdk = 36
+        versionCode = 1
+        versionName = "1.0.0"
+
+        // Nothing here talks to a network, and there is no native code: one
+        // universal APK of Compose/Kotlin bytecode only.
+    }
+
+    // Dependencies metadata is stripped from the artifacts: it would otherwise be
+    // stamped with the build machine's paths and identity, which is exactly what
+    // makes a reproducible build differ.
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = rootProject.file(releaseStoreFile!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                // minSdk 26 verifies APK Signature Scheme v2; an extra JAR
+                // signature would add a second, weaker digest over the same files.
+                enableV1Signing = false
+                enableV2Signing = true
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            isMinifyEnabled = false
+        }
+        release {
+            if (hasReleaseKeystore) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    packaging {
+        resources {
+            excludes += setOf(
+                "META-INF/AL2.0",
+                "META-INF/LGPL2.1",
+                "META-INF/LICENSE",
+                "META-INF/LICENSE.txt",
+                "META-INF/NOTICE",
+                "META-INF/NOTICE.txt",
+                "META-INF/DEPENDENCIES",
+                "META-INF/*.kotlin_module"
+            )
+        }
+    }
+
+    lint {
+        abortOnError = true
+        checkReleaseBuilds = true
+        warningsAsErrors = false
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+}
+
+dependencies {
+    val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
+    implementation(composeBom)
+
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
+
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-core")
+    implementation("androidx.compose.ui:ui-tooling-preview")
+    debugImplementation("androidx.compose.ui:ui-tooling")
+
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    testImplementation("junit:junit:4.13.2")
+}
