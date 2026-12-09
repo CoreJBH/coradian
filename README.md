@@ -89,7 +89,7 @@ A vault of plain Markdown files, plus a local agent that can read them.
 Requires JDK 17, Android SDK 36, NDK `30.0.16248370` and CMake 3.22.1.
 
 ```bash
-./gradlew :app:testDebugUnitTest   # 287 unit tests, JVM only
+./gradlew :app:testDebugUnitTest   # 296 unit tests, JVM only
 ./gradlew :app:lintDebug
 ./gradlew :app:assembleDebug       # builds libcoradian_llama.so + libcoradian_whisper.so
 ./gradlew :app:assembleRelease -Pcoradian.unsignedRelease=true
