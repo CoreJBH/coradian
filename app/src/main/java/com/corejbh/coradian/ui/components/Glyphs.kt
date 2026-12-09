@@ -16,6 +16,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.corejbh.coradian.ui.theme.Ink
 
@@ -30,7 +31,8 @@ import com.corejbh.coradian.ui.theme.Ink
 enum class Glyph {
     SIDEBAR, DOTS, SEARCH, PLUS, FOLDER, FILE, GRAPH, GEAR, CLIP, SEND,
     CHEVRON_RIGHT, CHEVRON_DOWN, BACK, TRASH, PENCIL, DOWNLOAD, WEB, MIC,
-    NOTE_NEW, FOLDER_NEW, CLOSE, CHECK, SHARE, IMPORT, EXPORT, REFRESH, STAR, MOVE, GRIP
+    NOTE_NEW, FOLDER_NEW, CLOSE, CHECK, SHARE, IMPORT, EXPORT, REFRESH, STAR, MOVE, GRIP,
+    BOLT
 }
 
 @Composable
@@ -40,19 +42,20 @@ fun GlyphIcon(
     modifier: Modifier = Modifier,
     tint: Color = Ink.Muted,
     strokeWidth: Float = 1.7f,
+    iconSize: Dp = 24.dp,
     onClick: (() -> Unit)? = null
 ) {
     val description = contentDescription
     val box = if (onClick != null) {
-        modifier.size(24.dp).clickable(onClick = onClick)
+        modifier.size(iconSize).clickable(onClick = onClick)
     } else {
-        modifier.size(24.dp)
+        modifier.size(iconSize)
     }
     Box(
         box.semantics { if (description != null) this.contentDescription = description },
         contentAlignment = Alignment.Center
     ) {
-        Canvas(Modifier.size(24.dp)) {
+        Canvas(Modifier.size(iconSize)) {
             val unit = size.minDimension / 24f
             drawGlyph(glyph, tint, strokeWidth * unit)
         }
@@ -302,6 +305,20 @@ private fun DrawScope.drawGlyph(glyph: Glyph, color: Color, w: Float) {
             line(15f, 6.5f, 12f, 3.5f)
             line(9f, 17.5f, 12f, 20.5f)
             line(15f, 17.5f, 12f, 20.5f)
+        }
+        Glyph.BOLT -> {
+            // Fast mode: one zigzag, thin enough to sit beside the sidebar mark
+            // at 11 dp without turning into a blob.
+            val path = androidx.compose.ui.graphics.Path().apply {
+                moveTo(13.5f * s, 3f * s)
+                lineTo(6f * s, 13.5f * s)
+                lineTo(11f * s, 13.5f * s)
+                lineTo(10.5f * s, 21f * s)
+                lineTo(18f * s, 10.5f * s)
+                lineTo(13f * s, 10.5f * s)
+                close()
+            }
+            drawPath(path, color, style = Stroke(width = w, cap = StrokeCap.Round))
         }
     }
 }

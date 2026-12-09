@@ -40,6 +40,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -77,6 +79,7 @@ fun HomeScreen(
     onVoice: () -> Unit,
     onStop: () -> Unit,
     onNewChat: () -> Unit,
+    onToggleFast: () -> Unit,
     onImport: () -> Unit,
     onExport: () -> Unit,
     typeWelcome: Boolean = false,
@@ -90,9 +93,12 @@ fun HomeScreen(
     Column(modifier.fillMaxSize().imePadding()) {
         HomeTopBar(
             strings = strings,
+            fast = state.fastMode,
+            showFast = state.aiEnabled,
             onOpenDrawer = onOpenDrawer,
             onNewNote = onNewNote,
             onNewChat = onNewChat,
+            onToggleFast = onToggleFast,
             onImport = onImport,
             onExport = onExport,
             onOpenSettings = onOpenSettings,
@@ -143,9 +149,12 @@ private fun MenuItem(label: String, onClick: () -> Unit) {
 @Composable
 private fun HomeTopBar(
     strings: Strings,
+    fast: Boolean,
+    showFast: Boolean,
     onOpenDrawer: () -> Unit,
     onNewNote: () -> Unit,
     onNewChat: () -> Unit,
+    onToggleFast: () -> Unit,
     onImport: () -> Unit,
     onExport: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -177,6 +186,16 @@ private fun HomeTopBar(
         ) {
             GlyphIcon(Glyph.SIDEBAR, "Open vault", tint = Ink.Cyan)
         }
+        // Fast is a mode of the chat, so it lives in the chat's own bar and
+        // not in a settings page: one tap from the question it shortens.
+        if (showFast) {
+            FastToggle(
+                label = strings.fastMode,
+                description = if (fast) strings.fastOn else strings.fastOff,
+                on = fast,
+                onToggle = onToggleFast
+            )
+        }
         Spacer(Modifier.weight(1f))
         // A conversation can be wiped from here as well as from the menu: one
         // tap back to the blank mark and the welcome line.
@@ -196,6 +215,45 @@ private fun HomeTopBar(
             }
         }
         Spacer(Modifier.width(4.dp))
+    }
+}
+
+/**
+ * The chat's `Fast` switch: a 26 dp capsule beside the sidebar mark.
+ *
+ * Not the settings screen's switch and not a full-width pill — it is a mode of
+ * the next answer, so it is the bolt, the word, and a hairline that goes cyan
+ * when the mode is on. Off, it is the dimmest thing in the bar; on, it is the
+ * one piece of cyan the user just touched.
+ */
+@Composable
+private fun FastToggle(label: String, description: String, on: Boolean, onToggle: () -> Unit) {
+    Row(
+        Modifier
+            .height(26.dp)
+            .background(
+                if (on) Ink.Cyan.copy(alpha = 0.12f) else Color.Transparent,
+                RoundedCornerShape(13.dp)
+            )
+            .border(1.dp, if (on) Ink.BorderBright else Ink.Border, RoundedCornerShape(13.dp))
+            .clickable(onClickLabel = description, onClick = onToggle)
+            .padding(horizontal = 8.dp)
+            .semantics { contentDescription = description },
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        GlyphIcon(
+            Glyph.BOLT,
+            null,
+            tint = if (on) Ink.Cyan else Ink.Dim,
+            strokeWidth = 1.6f,
+            iconSize = 11.dp
+        )
+        Spacer(Modifier.width(5.dp))
+        Text(
+            label,
+            style = MetaStyle.copy(fontSize = 9.sp, letterSpacing = 0.8.sp),
+            color = if (on) Ink.Cyan else Ink.Dim
+        )
     }
 }
 

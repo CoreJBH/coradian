@@ -70,6 +70,8 @@ data class CoradianUiState(
     val totalBytes: Long = 0,
     val aiEnabled: Boolean = true,
     val webEnabled: Boolean = true,
+    /** The chat's `Fast` mode: shorter answers, no web lookup, more threads. */
+    val fastMode: Boolean = false,
     val chat: List<ChatEntry> = emptyList(),
     val status: AiStatus = AiStatus.IDLE,
     val activeTool: String? = null,
@@ -116,6 +118,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
             language = settings.languageOrDefault(),
             aiEnabled = settings.aiEnabled,
             webEnabled = settings.webEnabled,
+            fastMode = settings.fastMode,
             modelName = settings.llamaModel,
             whisperName = settings.whisperModel,
             whisperLanguage = settings.whisperLanguage,
@@ -313,6 +316,24 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(webEnabled = enabled) }
     }
 
+    /**
+     * Turns the chat's `Fast` mode on or off.
+     *
+     * The choice is kept, and applied to the model that is already loaded:
+     * setting the thread count waits for a running turn to notice, so it must
+     * not run on the main thread.
+     */
+    fun setFastMode(enabled: Boolean) {
+        settings.fastMode = enabled
+        _state.update {
+            it.copy(
+                fastMode = enabled,
+                message = if (enabled) it.strings.fastOn else it.strings.fastOff
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) { engine.applyFastMode(enabled) }
+    }
+
     fun message(text: String?) {
         _state.update { it.copy(message = text) }
     }
@@ -364,6 +385,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         if (!_state.value.aiEnabled) return
         val language = _state.value.language
         val webEnabled = _state.value.webEnabled
+        val fast = _state.value.fastMode
 
         val document = attachmentText
         attachmentText = null
@@ -394,7 +416,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         answerJob = viewModelScope.launch {
-            engine.answer(history, language, webEnabled) { event -> onAiEvent(answerId, event) }
+            engine.answer(history, language, webEnabled, fast) { event -> onAiEvent(answerId, event) }
         }
     }
 

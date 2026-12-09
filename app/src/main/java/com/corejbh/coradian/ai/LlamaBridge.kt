@@ -48,6 +48,19 @@ object LlamaBridge {
         if (handle != 0L) nativeFree(handle)
     }
 
+    /**
+     * Changes how many CPU threads the context uses.
+     *
+     * `Fast` mode takes one core's worth more than the default ceiling. The
+     * count is fixed when a context starts, and reloading a gigabyte of weights
+     * to change a number would cost more than the threads save, so the loaded
+     * context is moved instead. A turn that is generating owns the context, and
+     * the engine leaves the count alone until that turn ends.
+     */
+    fun setThreads(handle: Long, threads: Int) {
+        if (handle != 0L && threads > 0) nativeSetThreads(handle, threads)
+    }
+
     fun formatChat(handle: Long, messages: List<Pair<String, String>>, addAssistant: Boolean): String =
         nativeFormatChat(
             handle,
@@ -101,6 +114,7 @@ object LlamaBridge {
     private external fun nativeLastError(): String
     private external fun nativeInspectModel(path: String): String
     private external fun nativeFree(handle: Long)
+    private external fun nativeSetThreads(handle: Long, threads: Int)
     private external fun nativeCancel(handle: Long)
     private external fun nativeContextSize(handle: Long): Int
     private external fun nativeCountTokens(handle: Long, text: String): Int
@@ -145,7 +159,7 @@ object NativeLoader {
         }
     }
 
-    const val COARDIAN_ABI = 5
+    const val COARDIAN_ABI = 6
 
     private fun load(name: String): Boolean = try {
         System.loadLibrary(name)

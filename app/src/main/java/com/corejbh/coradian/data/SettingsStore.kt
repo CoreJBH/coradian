@@ -52,6 +52,15 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_WEB_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_WEB_ENABLED, value).apply()
 
+    /**
+     * The chat's `Fast` mode: shorter answers, a lighter vault excerpt, no web
+     * lookup, and one core's worth of threads more. Off by default — the full
+     * answer is what a question gets until the user asks for speed.
+     */
+    var fastMode: Boolean
+        get() = prefs.getBoolean(KEY_FAST_MODE, false)
+        set(value) = prefs.edit().putBoolean(KEY_FAST_MODE, value).apply()
+
     /** File name inside `files/models`, not a path. */
     var llamaModel: String?
         get() = prefs.getString(KEY_LLAMA_MODEL, null)
@@ -79,6 +88,7 @@ class SettingsStore(context: Context) {
         const val KEY_LANGUAGE_CHOSEN = "language_chosen"
         const val KEY_AI_ENABLED = "ai_enabled"
         const val KEY_WEB_ENABLED = "web_enabled"
+        const val KEY_FAST_MODE = "fast_mode"
         const val KEY_LLAMA_MODEL = "llama_model"
         const val KEY_WHISPER_MODEL = "whisper_model"
         const val KEY_WHISPER_LANGUAGE = "whisper_language"

@@ -428,6 +428,26 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstri
 }
 
 JNIEXPORT void JNICALL
+Java_com_corejbh_coradian_ai_LlamaBridge_nativeSetThreads(JNIEnv *, jobject, jlong handle,
+                                                         jint n_threads) {
+    Session * session = as_session(handle);
+    if (session == nullptr || session->ctx == nullptr) return;
+    // A generation owns the context until it returns. The thread count is read
+    // when a graph is built, so changing it under a running decode would change
+    // the arithmetic of a turn that has already started; the caller applies the
+    // mode at its next round instead.
+    if (session->busy.load()) return;
+    const int32_t n = n_threads > 0 ? n_threads : 4;
+    try {
+        llama_set_n_threads(session->ctx, n, n);
+    } catch (const std::exception & e) {
+        note_problem(std::string("native set threads failed: ") + e.what());
+    } catch (...) {
+        note_problem("native set threads failed: unknown native error");
+    }
+}
+
+JNIEXPORT void JNICALL
 Java_com_corejbh_coradian_ai_LlamaBridge_nativeFree(JNIEnv *, jobject, jlong handle) {
     Session * session = as_session(handle);
     if (session == nullptr) return;

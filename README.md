@@ -9,7 +9,7 @@ Your notes are <code>.md</code> files you can open with any editor. The model th
 is loaded from a file you choose, runs on the phone's CPU, and never sends a note anywhere.</p>
 
 <p align="center">
-  <img alt="Release v1.1.9" src="https://img.shields.io/badge/release-v1.1.9-00D8EB?style=flat-square">
+  <img alt="Release v1.1.10" src="https://img.shields.io/badge/release-v1.1.10-00D8EB?style=flat-square">
   <img alt="CPU only" src="https://img.shields.io/badge/engine-CPU%20only-00D8EB?style=flat-square">
   <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3ddc84?style=flat-square">
   <img alt="arm64-v8a" src="https://img.shields.io/badge/ABI-arm64--v8a-00D8EB?style=flat-square">
@@ -22,7 +22,7 @@ is loaded from a file you choose, runs on the phone's CPU, and never sends a not
 ```
 coradian://home
 ──────────────────────────────────────────────
-  ☰                                    +    ⋮
+  ☰  ⚡ Fast                            +    ⋮
 
                  ◇  the cube turns while
                     the model is thinking
@@ -55,6 +55,12 @@ A vault of plain Markdown files, plus a local agent that can read them.
   phone from throttling in the middle of an answer. Nothing is loaded until you ask the
   first question, and `AI OFF` frees it again — 0 MB of model memory while you are only
   reading notes.
+* **`Fast` mode.** One tap in the chat bar (the `⚡ Fast` capsule) trades the full answer
+  for a quicker one: the reply is capped at 384 tokens with a one-or-two-sentence
+  instruction, the vault excerpt shrinks to a short page, the DuckDuckGo lookup is left
+  out of the turn entirely, and the engine may take up to six threads. Off by default,
+  saved with the other settings, and applied to the model that is already loaded — no
+  reload of a gigabyte of weights to change one number.
 * **Five tools, no more.** `search_notes`, `read_note`, `create_note`, `append_note`,
   `web_search`. The first four touch only the vault; the fifth sends a search string to
   DuckDuckGo and nothing else. Note text is never put in a web query — the prompt says
@@ -83,7 +89,7 @@ A vault of plain Markdown files, plus a local agent that can read them.
 Requires JDK 17, Android SDK 36, NDK `30.0.16248370` and CMake 3.22.1.
 
 ```bash
-./gradlew :app:testDebugUnitTest   # 279 unit tests, JVM only
+./gradlew :app:testDebugUnitTest   # 287 unit tests, JVM only
 ./gradlew :app:lintDebug
 ./gradlew :app:assembleDebug       # builds libcoradian_llama.so + libcoradian_whisper.so
 ./gradlew :app:assembleRelease -Pcoradian.unsignedRelease=true

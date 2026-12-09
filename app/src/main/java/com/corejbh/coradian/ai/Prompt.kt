@@ -24,6 +24,7 @@ object Prompt {
         noteCount: Int,
         folderCount: Int,
         webEnabled: Boolean,
+        fast: Boolean = false,
         vaultContext: String = ""
     ): String {
         val answerIn = when (language) {
@@ -34,6 +35,15 @@ object Prompt {
         return buildString {
             appendLine("You are Coradian, a private assistant built into a Markdown notes app. The notes, the model and the tools all run on this phone.")
             appendLine("Answer in $answerIn. Be concise: one to four short sentences unless the user asks for more. Plain text or Markdown, no preamble.")
+            // `Fast` is a promise about this turn's latency, so the instruction
+            // that shortens the answer is the one line that matters most; the
+            // web line below already says the lookup is unavailable.
+            if (fast) {
+                appendLine(
+                    "FAST MODE: answer in one or two short sentences from what you already have. " +
+                        "Do not use web_search, and read no more than one note."
+                )
+            }
             appendLine()
             appendLine("You can use these tools. To call one, write exactly one tag and nothing after it:")
             appendLine("<tool>{\"name\":\"TOOL\",\"args\":{...}}</tool>")

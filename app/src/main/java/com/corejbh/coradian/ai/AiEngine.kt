@@ -115,11 +115,37 @@ class AiEngine(
     }
 
     /**
+     * Moves the loaded engine to the thread count [fast] asks for.
+     *
+     * The count is set when a context starts, so the choice is pushed into the
+     * context that is already in memory instead of reloading a gigabyte of
+     * weights to change one number. A turn in flight owns the context and
+     * applies its own mode at its next round, so this stands aside rather than
+     * waiting behind it.
+     */
+    suspend fun applyFastMode(fast: Boolean) {
+        if (!generationLock.tryLock()) return
+        try {
+            val active = handle
+            if (active != 0L) {
+                LlamaBridge.setThreads(
+                    active,
+                    threadsFor(Runtime.getRuntime().availableProcessors(), fast)
+                )
+            }
+        } finally {
+            generationLock.unlock()
+        }
+    }
+
+    /**
      * Loads the active model if it is not loaded yet.
      *
+     * @param fast whether this load starts on `Fast` mode's thread ceiling; a
+     *   loaded context can be moved to the other count with [applyFastMode].
      * @return null on success, or the reason it could not be loaded.
      */
-    suspend fun load(): AiEvent.Reason? = loadLock.withLock {
+    suspend fun load(fast: Boolean = false): AiEvent.Reason? = loadLock.withLock {
         if (handle != 0L) return null
         if (!LlamaBridge.available()) return AiEvent.Reason.ENGINE_MISSING
         val file = models.file(settings.llamaModel) ?: models.firstModel()
@@ -136,8 +162,7 @@ class AiEngine(
         }
         inspectedArch = probe.takeIf { it.isNotBlank() }
 
-        val threads = (Runtime.getRuntime().availableProcessors() - 1)
-            .coerceIn(2, CPU_THREADS_MAX)
+        val threads = threadsFor(Runtime.getRuntime().availableProcessors(), fast)
         val newHandle = withContext(Dispatchers.IO) {
             LlamaBridge.load(file.absolutePath, CONTEXT_SIZE, threads, 512)
         }
@@ -185,13 +210,14 @@ class AiEngine(
         history: List<AiMessage>,
         language: AppLanguage,
         webEnabled: Boolean,
+        fast: Boolean = false,
         onEvent: (AiEvent) -> Unit
     ) = generationLock.withLock {
         cancelled = false
         // Say "loading the model" only when there is a model to load: after the
         // first question the wait is prefill, and the chat line says thinking.
         if (!isLoaded()) onEvent(AiEvent.LoadingModel)
-        val loadFailure = load()
+        val loadFailure = load(fast)
         if (loadFailure != null) {
             onEvent(AiEvent.Failed(loadFailure, detailFor(loadFailure)))
             return@withLock
@@ -203,7 +229,18 @@ class AiEngine(
             return@withLock
         }
 
-        val tools = AgentTools(vault, webEnabled = { webEnabled })
+        // The mode is also the thread count: a turn that switched on `Fast`
+        // mid-chat gets the boost now, and one that switched it off loses it.
+        LlamaBridge.setThreads(
+            activeHandle,
+            threadsFor(Runtime.getRuntime().availableProcessors(), fast)
+        )
+
+        // Fast also takes the network out of the turn: the web tool is the only
+        // thing that waits on a lookup, so it is refused at the tool and named
+        // as unavailable in the prompt instead of being offered and timing out.
+        val webAllowed = webAllowed(webEnabled, fast)
+        val tools = AgentTools(vault, webEnabled = { webAllowed })
         val turns = history.filter { it.role == "user" || it.role == "assistant" }
         // Read the vault before the model writes anything. A 2B model on a phone
         // does not reliably decide to call search_notes, and when it does not it
@@ -223,13 +260,15 @@ class AiEngine(
             handle = activeHandle,
             language = language,
             snapshot = snapshot,
-            webEnabled = webEnabled,
+            webEnabled = webAllowed,
+            fast = fast,
             turns = turns,
             hits = hits
         ).toMutableList()
 
         val usedTools = ArrayList<String>()
         val startedAt = System.currentTimeMillis()
+        val answerBudget = tokenBudget(fast)
         var final = ""
         // A reasoning model is told to start its answer, not a thought: the
         // prompt closes the block before the first token (see [ThinkingMode]).
@@ -238,7 +277,7 @@ class AiEngine(
         withContext(Dispatchers.IO) {
             repeat(MAX_TOOL_ROUNDS + 1) { round ->
                 if (cancelled) return@withContext
-                val fitted = fitConversation(activeHandle, conversation, reservedTokens = MAX_NEW_TOKENS)
+                val fitted = fitConversation(activeHandle, conversation, reservedTokens = answerBudget)
                 val prompt = ThinkingMode.prepare(
                     LlamaBridge.formatChat(
                         activeHandle,
@@ -280,7 +319,7 @@ class AiEngine(
                 }
 
                 val result = LlamaBridge.generate(
-                    activeHandle, prompt, MAX_NEW_TOKENS, TEMPERATURE, TOP_P, sink
+                    activeHandle, prompt, answerBudget, TEMPERATURE, TOP_P, sink
                 )
                 val tail = gate.push(think.flush()) + gate.flush()
                 if (tail.isNotEmpty()) {
@@ -357,35 +396,38 @@ class AiEngine(
      * The system message plus the turns, fitted to the context window.
      *
      * The vault context is the one part that grows with the answer's budget, so
-     * it is the part that gives way: three sizes are tried with the model's own
-     * tokenizer, and the largest that leaves room for the answer and a tool
-     * result wins. A 4096-token window with 1024 reserved for the reply cannot
-     * hold a page of notes and a chat at once.
+     * it is the part that gives way: sizes from a page of notes down to none are
+     * tried with the model's own tokenizer, and the largest that leaves room for
+     * the answer and a tool result wins. A 4096-token window with 1024 reserved
+     * for the reply cannot hold a page of notes and a chat at once, and in `Fast`
+     * mode the same window keeps only 384 for the reply and a lighter page.
      */
     private fun buildConversation(
         handle: Long,
         language: AppLanguage,
         snapshot: VaultSnapshot,
         webEnabled: Boolean,
+        fast: Boolean,
         turns: List<AiMessage>,
         hits: List<NoteHit>
     ): List<AiMessage> {
         val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-        val room = contextLimit(handle) - TOOL_RESULT_RESERVE
+        val room = contextLimit(handle, tokenBudget(fast)) - toolReserve(fast)
         var smallest = emptyList<AiMessage>()
-        for (budget in CONTEXT_BUDGETS) {
+        for (budget in contextBudgets(fast)) {
             val system = Prompt.system(
                 language = language,
                 today = today,
                 noteCount = snapshot.notes.size,
                 folderCount = snapshot.folders.size,
                 webEnabled = webEnabled,
+                fast = fast,
                 vaultContext = VaultContext.build(hits, snapshot.notes, budget)
             )
             val candidate = fitConversation(
                 handle,
                 listOf(AiMessage("system", system)) + turns,
-                reservedTokens = MAX_NEW_TOKENS
+                reservedTokens = tokenBudget(fast)
             )
             smallest = candidate
             val tokens = LlamaBridge.countTokens(handle, renderForCounting(handle, candidate))
@@ -441,11 +483,27 @@ class AiEngine(
         const val CPU_THREADS_MAX = 4
 
         /**
+         * The `Fast` mode ceiling: every core but one, up to six.
+         *
+         * Four stays the default because heat, not arithmetic, is what ends a
+         * long session on a phone. A user who asks for Fast is choosing that
+         * trade for the turns they ask for, and can switch it off again.
+         */
+        const val FAST_CPU_THREADS_MAX = 6
+
+        /**
          * Room for an answer that uses a tool and then writes the reply in the
          * same turn. At 512 a long answer was cut off mid-sentence, and before
          * thinking was closed it was spent entirely on reasoning.
          */
         const val MAX_NEW_TOKENS = 1024
+
+        /**
+         * `Fast` mode's answer ceiling. The prompt asks for one or two
+         * sentences; 384 tokens is well past that and still cuts the prefill and
+         * decode that a 1024-token answer would have paid for.
+         */
+        const val FAST_MAX_NEW_TOKENS = 384
         const val MAX_TOOL_ROUNDS = 3
         const val TEMPERATURE = 0.6f
         const val TOP_P = 0.95f
@@ -462,10 +520,49 @@ class AiEngine(
         )
 
         /**
+         * `Fast` mode's vault excerpts, largest first. The local search still
+         * runs — it is how the answer stays grounded — but a page of notes is
+         * what costs prefill time, so Fast carries two short excerpts and then
+         * falls back to names the model can read itself.
+         */
+        val FAST_CONTEXT_BUDGETS = intArrayOf(1200, 600, 0)
+
+        /**
          * Tokens kept free for the result of a tool call made in this turn: a
          * `read_note` of a long note is added to the same window the answer is
          * being written from.
          */
         const val TOOL_RESULT_RESERVE = 400
+
+        /** `Fast` mode's tool result reserve, half a long note instead of one. */
+        const val FAST_TOOL_RESULT_RESERVE = 280
+
+        /** Tokens one answer may take in the mode asked for. */
+        fun tokenBudget(fast: Boolean): Int = if (fast) FAST_MAX_NEW_TOKENS else MAX_NEW_TOKENS
+
+        /** Tokens held back for a tool result in the mode asked for. */
+        fun toolReserve(fast: Boolean): Int =
+            if (fast) FAST_TOOL_RESULT_RESERVE else TOOL_RESULT_RESERVE
+
+        /**
+         * Vault-context sizes for the mode asked for. A copy is not handed out:
+         * the caller only reads it, and these are constants.
+         */
+        fun contextBudgets(fast: Boolean): IntArray =
+            if (fast) FAST_CONTEXT_BUDGETS else CONTEXT_BUDGETS
+
+        /**
+         * Threads one turn may take: one core always stays with the UI, and the
+         * ceiling is the mode's.
+         */
+        fun threadsFor(cores: Int, fast: Boolean): Int =
+            (cores - 1).coerceIn(2, if (fast) FAST_CPU_THREADS_MAX else CPU_THREADS_MAX)
+
+        /**
+         * Whether this turn may reach the network at all. Fast never does: the
+         * `Web` switch is a standing choice, and Fast is a choice about this
+         * turn being quick, so a lookup that would wait is not offered.
+         */
+        fun webAllowed(webEnabled: Boolean, fast: Boolean): Boolean = webEnabled && !fast
     }
 }

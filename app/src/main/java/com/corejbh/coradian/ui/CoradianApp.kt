@@ -222,6 +222,7 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                         onVoice = { voiceLauncher.launch(arrayOf("audio/*")) },
                         onStop = viewModel::stopAnswering,
                         onNewChat = viewModel::newChat,
+                        onToggleFast = { viewModel.setFastMode(!state.fastMode) },
                         onImport = {
                             importLauncher.launch(
                                 arrayOf("application/zip", "text/markdown", "text/plain", "application/octet-stream")
