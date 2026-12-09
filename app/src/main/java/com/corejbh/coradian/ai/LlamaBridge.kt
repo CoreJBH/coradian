@@ -29,26 +29,16 @@ object LlamaBridge {
     /**
      * Loads a model.
      *
-     * [gpuLayers] is how many transformer layers are handed to the GPU: a large
-     * number (99) means "all of them", 0 means the CPU only. The engine itself
-     * decides whether it can honour that: a build with the Vulkan backend and a
-     * device that reports one offloads, and anything else keeps the weights on
-     * the CPU instead of failing the load.
+     * The engine runs on the CPU, always: v1.1.9 removed the GPU backend, so
+     * there is no layer count to pass and nothing to offload. [threads] is the
+     * only performance choice the caller makes.
      */
     fun load(
         path: String,
         contextSize: Int,
         threads: Int,
-        batch: Int = 512,
-        gpuLayers: Int = 0
-    ): Long = nativeLoad(path, contextSize, threads, batch, gpuLayers)
-
-    /**
-     * The GPU the engine can offload to (`Adreno (TM) 740`, `Mali-G715`), or an
-     * empty string when this build has no Vulkan backend or the device has no
-     * Vulkan GPU. Asked after [nativeBackendInit]; it never loads a model.
-     */
-    fun gpuDevice(): String = if (available()) nativeGpuDevice() else ""
+        batch: Int = 512
+    ): Long = nativeLoad(path, contextSize, threads, batch)
 
     fun backendInit() {
         if (available()) nativeBackendInit()
@@ -105,11 +95,9 @@ object LlamaBridge {
         path: String,
         contextSize: Int,
         threads: Int,
-        batch: Int,
-        gpuLayers: Int
+        batch: Int
     ): Long
     private external fun nativeBackendInit()
-    private external fun nativeGpuDevice(): String
     private external fun nativeLastError(): String
     private external fun nativeInspectModel(path: String): String
     private external fun nativeFree(handle: Long)
@@ -157,7 +145,7 @@ object NativeLoader {
         }
     }
 
-    const val COARDIAN_ABI = 4
+    const val COARDIAN_ABI = 5
 
     private fun load(name: String): Boolean = try {
         System.loadLibrary(name)

@@ -13,6 +13,12 @@
 // qwen35moe and qwen3next included), and a failed load now returns the engine's
 // own reason — bad magic, unknown architecture, or out of memory — instead of a
 // single opaque NULL.
+//
+// v1.1.9 removed the Vulkan GPU backend. On a Galaxy device it computed slower
+// than the CPU, kept the phone warm, and produced broken tokens; nothing in
+// v1.1.8's guard rails made it worth the size. The engine is CPU only now: the
+// library no longer registers a GPU device, no weights are offloaded, and the
+// settings screen has no GPU switch to flip.
 
 #include <jni.h>
 
@@ -28,7 +34,6 @@
 #include <unistd.h>
 
 #include "llama.h"
-#include "ggml-backend.h"
 #include "utf8.h"
 
 namespace {
@@ -94,9 +99,9 @@ std::string take_problem() {
 
 /** Records a short reason for the last failure.
  *
- * The log callback only sees what ggml prints; a C++ exception thrown out of
- * the Vulkan backend never reaches it, so the catch blocks below put the
- * exception's own words here instead. Kotlin reads this with nativeLastError().
+ * The log callback only sees what ggml prints; a C++ exception thrown out of the
+ * engine never reaches it, so the catch blocks below put the exception's own
+ * words here instead. Kotlin reads this with nativeLastError().
  */
 void note_problem(const std::string & text) {
     std::lock_guard<std::mutex> lock(g_problem_mutex);
@@ -107,8 +112,7 @@ void note_problem(const std::string & text) {
  *
  * Never throws: this runs inside a catch block, and an exception escaping it
  * would reach std::terminate() — the exact crash these catch blocks exist to
- * prevent. A driver that refused a pipeline a moment ago can fail again while
- * the buffers are torn down.
+ * prevent. The engine can fail again while the buffers are torn down.
  */
 void free_partial(llama_context * ctx, llama_model * model) {
     try {
@@ -284,42 +288,6 @@ void install_log_callback() {
     llama_log_set(log_callback, nullptr);
 }
 
-/**
- * Keeps the Vulkan backend out of the answer's arithmetic.
- *
- * Three features of ggml-vulkan are wrong on mobile drivers — Adreno and Mali —
- * in a way that shows up as broken tokens rather than as a crash:
- *
- * - **FP16 storage and compute.** The backend promotes its buffers to 16-bit
- *   floats when it can, and a small model's logits (Qwen3.5 among them) overrun
- *   half precision: the answer comes out as `12-12-12-12-…` instead of words.
- * - **The 4×8 integer dot product**, whose layout some drivers execute wrongly.
- * - **Cooperative matrices**, which these drivers support partially.
- *
- * ggml-vulkan already reads a variable for each of them and falls back to the
- * plain path, but only while it registers its devices, which happens inside
- * llama_backend_init(). So all three are set once, before any call to it. They
- * are process-wide and cheaper than a wrong answer: the engine is the only user
- * of Vulkan in this app.
- *
- * v1.1.8 adds a fourth: **operator fusion** (ggml-vulkan.cpp:5916, read into
- * `device->disable_fusion` at the same moment). A fused op is a pipeline built
- * from the shapes of two tensors; Adreno drivers rejected some of those
- * pipelines with VK_ERROR_UNKNOWN on a Galaxy device, and the resulting
- * `vk::SystemError` was what killed the app. The unfused path is the one ggml
- * ships for everyone whose driver cannot build those pipelines, so it costs a
- * little speed on the layers that were offloaded and nothing on the CPU.
- */
-void ensure_vulkan_safe_math() {
-    static std::once_flag once;
-    std::call_once(once, []() {
-        setenv("GGML_VK_DISABLE_F16", "1", 1);
-        setenv("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT", "1", 1);
-        setenv("GGML_VK_DISABLE_COOPMAT", "1", 1);
-        setenv("GGML_VK_DISABLE_FUSION", "1", 1);
-    });
-}
-
 // Tokenizes into `out`; returns false when the prompt does not fit.
 bool tokenize(const llama_vocab * vocab, const std::string & text, std::vector<llama_token> & out) {
     int32_t needed = llama_tokenize(vocab, text.c_str(), static_cast<int32_t>(text.size()),
@@ -361,58 +329,7 @@ extern "C" {
 JNIEXPORT void JNICALL
 Java_com_corejbh_coradian_ai_LlamaBridge_nativeBackendInit(JNIEnv *, jobject) {
     install_log_callback();
-    ensure_vulkan_safe_math();
     llama_backend_init();
-}
-
-/**
- * The GPU the engine can offload to, by name, or an empty string.
- *
- * The answer comes from the backends llama.cpp registered, not from a package
- * name: a build without the Vulkan backend registers none, and a phone whose
- * driver exposes no Vulkan device registers no GPU either. Both cases are the
- * same to the app — it loads on the CPU and says so.
- *
- * A phone's GPU is an integrated one. ggml-vulkan reports `Adreno`/`Mali`/
- * `Xclipse` as GGML_BACKEND_DEVICE_TYPE_IGPU (ggml-vulkan.cpp,
- * ggml_backend_vk_device_get_type), and only a discrete card as TYPE_GPU, so
- * checking TYPE_GPU alone found nothing on the hardware this app ships to and
- * the settings screen said "No Vulkan GPU" on a phone that has one. Both types
- * are a GPU here.
- *
- * The name shown is the Vulkan device description — `Adreno (TM) 730`, the
- * model the phone's driver reports — because "Vulkan0" tells the user nothing;
- * the backend's own device name is the fallback when a driver offers no
- * description.
- */
-JNIEXPORT jstring JNICALL
-Java_com_corejbh_coradian_ai_LlamaBridge_nativeGpuDevice(JNIEnv * env, jobject) {
-    // Registering the Vulkan backend enumerates the driver and can throw out of
-    // vulkan.hpp on a broken one. "No GPU" is the safe answer: the app then
-    // loads the model on the CPU instead of ending the process here.
-    try {
-        install_log_callback();
-        ensure_vulkan_safe_math();
-        llama_backend_init();
-        const size_t count = ggml_backend_dev_count();
-        for (size_t i = 0; i < count; ++i) {
-            ggml_backend_dev_t device = ggml_backend_dev_get(i);
-            if (device == nullptr) continue;
-            const enum ggml_backend_dev_type type = ggml_backend_dev_type(device);
-            if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) continue;
-            const char * description = ggml_backend_dev_description(device);
-            if (description != nullptr && description[0] != '\0') return to_jstring(env, description);
-            const char * name = ggml_backend_dev_name(device);
-            if (name != nullptr && name[0] != '\0') return to_jstring(env, name);
-        }
-        return to_jstring(env, "");
-    } catch (const std::exception & e) {
-        note_problem(std::string("Vulkan device query failed: ") + e.what());
-        return to_jstring(env, "");
-    } catch (...) {
-        note_problem("Vulkan device query failed: unknown native error");
-        return to_jstring(env, "");
-    }
 }
 
 /** The engine's own words for the last load failure, or an empty string. */
@@ -438,47 +355,36 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeInspectModel(JNIEnv * env, jobjec
 
 JNIEXPORT jlong JNICALL
 Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstring path,
-                                                    jint n_ctx, jint n_threads, jint n_batch,
-                                                    jint n_gpu_layers) {
+                                                    jint n_ctx, jint n_threads, jint n_batch) {
     const std::string model_path = to_string(env, path);
     if (model_path.empty()) return 0;
 
     // Nothing below may throw across the JNI boundary.
     //
-    // ggml-vulkan is written against vulkan.hpp's throwing API: a pipeline the
-    // driver refuses (VK_ERROR_UNKNOWN on Adreno) or a device that runs out of
-    // memory surfaces as `vk::SystemError` from
-    // `createComputePipeline(...).value` (ggml-vulkan.cpp:829). A C++ exception
-    // leaving a JNI method calls std::terminate() — the app dies with SIGABRT
-    // before Kotlin sees anything, which is exactly how v1.1.7 "just closed"
-    // when a question was asked with the GPU on. Every path out of this
-    // function is therefore inside a catch: a failed load is 0, with the
-    // exception's words kept in g_last_problem for AiEngine, which then retries
-    // the same file on the CPU and the user still gets an answer.
+    // A C++ exception leaving a JNI method calls std::terminate() — the app
+    // dies with SIGABRT before Kotlin sees anything, which is how v1.1.7 "just
+    // closed" when a question was asked with the GPU on. The Vulkan backend is
+    // gone in v1.1.9, but the engine is third-party C++ and the boundary rule
+    // is the same: every path out of this function is inside a catch, so a
+    // failed load is 0 with the exception's words kept in g_last_problem for
+    // AiEngine, which reports them instead of the process dying.
     llama_model * model = nullptr;
     llama_context * ctx = nullptr;
     try {
         install_log_callback();
-        ensure_vulkan_safe_math();
         llama_backend_init();
         clear_problem();
 
         llama_model_params mparams = llama_model_default_params();
-        // A positive count is how many layers go to the GPU; llama.cpp clamps it to
-        // the model's own layer count, and with no GPU backend registered it simply
-        // keeps the weights where they are instead of failing.
-        mparams.n_gpu_layers = n_gpu_layers > 0 ? n_gpu_layers : 0;
-        // With `devices == nullptr` llama.cpp picks every registered backend by
-        // itself, and it keeps the Vulkan device in the model's device list even at
-        // n_gpu_layers = 0 — the host buffers and the graph still run through the
-        // phone's Vulkan driver. That is how a turn with the GPU switched off still
-        // produced `the-the-the`: the driver was doing the maths either way. An
-        // empty, null-terminated list names no device, so the model is built and run
-        // on the CPU backend alone.
+        // No weights leave the CPU. The GPU backend is not compiled in, and an
+        // explicit empty device list keeps llama.cpp from choosing a device of
+        // its own if one is ever registered again: with `devices == nullptr` it
+        // picks every backend it has, and v1.1.8 learned the hard way that a
+        // device picked for you changes the arithmetic whether or not layers
+        // are offloaded to it.
         static ggml_backend_dev_t cpu_only_devices[] = { nullptr };
-        if (mparams.n_gpu_layers <= 0) {
-            mparams.devices = cpu_only_devices;
-        }
+        mparams.devices = cpu_only_devices;
+        mparams.n_gpu_layers = 0;
         mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
         mparams.check_tensors = false;
 
@@ -492,12 +398,8 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstri
         cparams.n_threads = n_threads > 0 ? n_threads : 4;
         cparams.n_threads_batch = n_threads > 0 ? n_threads : 4;
         cparams.embeddings = false;
-        // The KV cache stays in system memory even when weights are offloaded.
-        // A phone's GPU shares the host's RAM — offloading KQV there buys no
-        // memory, and on Adreno it is one more buffer the driver can fail to
-        // allocate while the model is already several gigabytes deep in the
-        // same heap. v1.1.8 keeps it on the CPU side; the layers that do run on
-        // the GPU still read it.
+        // The KV cache stays in system memory: there is nowhere else for it to
+        // go on a CPU-only engine.
         cparams.offload_kqv = false;
         cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
         cparams.no_perf = true;
@@ -515,11 +417,11 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstri
         session->n_ctx = static_cast<int32_t>(llama_n_ctx(ctx));
         return static_cast<jlong>(reinterpret_cast<intptr_t>(session));
     } catch (const std::exception & e) {
-        note_problem(std::string("Vulkan load failed: ") + e.what());
+        note_problem(std::string("native load failed: ") + e.what());
         free_partial(ctx, model);
         return 0;
     } catch (...) {
-        note_problem("Vulkan load failed: unknown native error");
+        note_problem("native load failed: unknown native error");
         free_partial(ctx, model);
         return 0;
     }
@@ -663,7 +565,7 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
 
     // The turn owns the context until this function returns, and the busy flag
     // has to come back on every path out — including the exception path, or one
-    // failed Vulkan decode would leave the engine permanently "busy".
+    // failed decode would leave the engine permanently "busy".
     struct BusyGuard {
         Session * session;
         ~BusyGuard() { session->busy.store(false); }
@@ -672,12 +574,10 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
     std::string output;
     std::string error;
 
-    // A driver failure inside llama_decode throws out of vulkan.hpp; uncaught it
-    // would reach std::terminate() and take the app down with it. Here it ends
-    // the turn instead: the reason is kept for the settings screen, and
-    // DECODE_FAILED is the marker Kotlin already handles — on a model loaded with
-    // GPU layers it frees the handle, reloads the same file on the CPU, and asks
-    // again, so the question is answered rather than failed.
+    // A failure inside llama_decode would otherwise throw through the JNI
+    // boundary and reach std::terminate(), taking the app down with it. Here it
+    // ends the turn instead: the reason is kept for the settings screen, and
+    // DECODE_FAILED is the marker Kotlin already handles.
     try {
         jclass sink_class = sink != nullptr ? env->GetObjectClass(sink) : nullptr;
         jmethodID on_token = nullptr;
@@ -784,10 +684,10 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
             // mark — and `output` is trimmed too, so both sides agree.
         }
     } catch (const std::exception & e) {
-        note_problem(std::string("Vulkan decode failed: ") + e.what());
+        note_problem(std::string("native decode failed: ") + e.what());
         error = "DECODE_FAILED";
     } catch (...) {
-        note_problem("Vulkan decode failed: unknown native error");
+        note_problem("native decode failed: unknown native error");
         error = "DECODE_FAILED";
     }
 

@@ -70,10 +70,6 @@ data class CoradianUiState(
     val totalBytes: Long = 0,
     val aiEnabled: Boolean = true,
     val webEnabled: Boolean = true,
-    val gpuEnabled: Boolean = true,
-    /** Where the loaded weights actually are; [gpuName] is the device that took them. */
-    val gpuState: AiEngine.GpuState = AiEngine.GpuState.OFF,
-    val gpuName: String? = null,
     val chat: List<ChatEntry> = emptyList(),
     val status: AiStatus = AiStatus.IDLE,
     val activeTool: String? = null,
@@ -120,7 +116,6 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
             language = settings.languageOrDefault(),
             aiEnabled = settings.aiEnabled,
             webEnabled = settings.webEnabled,
-            gpuEnabled = settings.gpuEnabled,
             modelName = settings.llamaModel,
             whisperName = settings.whisperModel,
             whisperLanguage = settings.whisperLanguage,
@@ -313,25 +308,6 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun setGpuEnabled(enabled: Boolean) {
-        settings.gpuEnabled = enabled
-        _state.update {
-            it.copy(
-                gpuEnabled = enabled,
-                gpuState = if (enabled) it.gpuState else AiEngine.GpuState.OFF,
-                gpuName = if (enabled) it.gpuName else null
-            )
-        }
-        // Placement is decided when a model is loaded, so a model already in
-        // memory keeps the old one until it is loaded again. It is released now
-        // and reloaded at the next question, which is also when a GPU that was
-        // only switched on gets its chance.
-        viewModelScope.launch(Dispatchers.IO) { engine.unload() }
-        _state.update {
-            it.copy(modelName = settings.llamaModel, status = AiStatus.IDLE, activeTool = null)
-        }
-    }
-
     fun setWebEnabled(enabled: Boolean) {
         settings.webEnabled = enabled
         _state.update { it.copy(webEnabled = enabled) }
@@ -429,9 +405,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update {
                     it.copy(
                         status = AiStatus.LOADING,
-                        modelName = engine.loadedModelName(),
-                        gpuState = engine.gpuState(),
-                        gpuName = engine.gpuDeviceName()
+                        modelName = engine.loadedModelName()
                     )
                 }
             }
@@ -485,9 +459,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
                     it.copy(
                         status = AiStatus.IDLE,
                         activeTool = null,
-                        modelName = engine.loadedModelName() ?: it.modelName,
-                        gpuState = engine.gpuState(),
-                        gpuName = engine.gpuDeviceName()
+                        modelName = engine.loadedModelName() ?: it.modelName
                     )
                 }
             }

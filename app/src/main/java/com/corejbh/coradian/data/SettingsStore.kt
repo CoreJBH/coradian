@@ -52,18 +52,6 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_WEB_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_WEB_ENABLED, value).apply()
 
-    /**
-     * Whether the engine may put the model's weights on the phone's GPU.
-     *
-     * On by default: the Vulkan backend is compiled in, and when the device has
-     * no Vulkan GPU — or the offload fails — the engine falls back to the CPU
-     * by itself. The choice is remembered because a GPU that computes a
-     * quantised model badly is still a GPU the user may want to keep off.
-     */
-    var gpuEnabled: Boolean
-        get() = prefs.getBoolean(KEY_GPU_ENABLED, true)
-        set(value) = prefs.edit().putBoolean(KEY_GPU_ENABLED, value).apply()
-
     /** File name inside `files/models`, not a path. */
     var llamaModel: String?
         get() = prefs.getString(KEY_LLAMA_MODEL, null)
@@ -91,7 +79,6 @@ class SettingsStore(context: Context) {
         const val KEY_LANGUAGE_CHOSEN = "language_chosen"
         const val KEY_AI_ENABLED = "ai_enabled"
         const val KEY_WEB_ENABLED = "web_enabled"
-        const val KEY_GPU_ENABLED = "gpu_enabled"
         const val KEY_LLAMA_MODEL = "llama_model"
         const val KEY_WHISPER_MODEL = "whisper_model"
         const val KEY_WHISPER_LANGUAGE = "whisper_language"

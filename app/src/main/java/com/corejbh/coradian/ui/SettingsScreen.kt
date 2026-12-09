@@ -29,9 +29,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import java.util.Locale
 import com.corejbh.coradian.BuildConfig
-import com.corejbh.coradian.ai.AiEngine
 import com.corejbh.coradian.ai.ModelCatalog
 import com.corejbh.coradian.data.AppLanguage
 import com.corejbh.coradian.ui.components.Glyph
@@ -56,7 +54,6 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onSetLanguage: (AppLanguage) -> Unit,
     onToggleAi: (Boolean) -> Unit,
-    onToggleGpu: (Boolean) -> Unit,
     onToggleWeb: (Boolean) -> Unit,
     onOpenShop: () -> Unit,
     onUnload: () -> Unit,
@@ -110,14 +107,6 @@ fun SettingsScreen(
                 Action(strings.modelShop, onOpenShop)
                 if (state.modelName != null) Action(strings.unload, onUnload)
             }
-
-            Section(strings.gpuLabel, strings.gpuDetail)
-            ToggleRow(
-                label = gpuLine(state),
-                detail = "",
-                checked = state.gpuEnabled,
-                onCheckedChange = onToggleGpu
-            )
 
             Section(strings.webSection, strings.webDetail)
             ToggleRow(
@@ -175,25 +164,6 @@ fun SettingsScreen(
             )
             Spacer(Modifier.height(40.dp))
         }
-    }
-}
-
-/**
- * Where the model's weights are right now, in one line.
- *
- * The state comes from the engine, not from the setting: the toggle can be on
- * while the phone has no Vulkan GPU, or while a driver refused the model — and
- * in both cases the user is told the answer still works, on the CPU.
- */
-private fun gpuLine(state: CoradianUiState): String {
-    val strings = state.strings
-    return when (state.gpuState) {
-        AiEngine.GpuState.ACTIVE -> state.gpuName?.let {
-            String.format(Locale.US, strings.gpuActive, it)
-        } ?: strings.gpuActive
-        AiEngine.GpuState.FALLBACK -> strings.gpuFallback
-        AiEngine.GpuState.UNSUPPORTED -> strings.gpuNoDevice
-        AiEngine.GpuState.OFF -> if (state.gpuEnabled) strings.gpuLabel else strings.gpuCpuOnly
     }
 }
 

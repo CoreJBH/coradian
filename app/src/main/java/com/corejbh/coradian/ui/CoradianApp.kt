@@ -142,7 +142,6 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                         onBack = { route = "home" },
                         onSetLanguage = viewModel::setLanguage,
                         onToggleAi = viewModel::setAiEnabled,
-                        onToggleGpu = viewModel::setGpuEnabled,
                         onToggleWeb = viewModel::setWebEnabled,
                         onOpenShop = { route = "models" },
                         onUnload = viewModel::unloadModel,

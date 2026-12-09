@@ -6,11 +6,11 @@
 
 <p align="center"><b>An offline Markdown vault with an agent that runs on your phone.</b><br>
 Your notes are <code>.md</code> files you can open with any editor. The model that answers questions about them
-is loaded from a file you choose, runs on the phone's CPU — or its Vulkan GPU — and never sends a note anywhere.</p>
+is loaded from a file you choose, runs on the phone's CPU, and never sends a note anywhere.</p>
 
 <p align="center">
-  <img alt="Release v1.1.8" src="https://img.shields.io/badge/release-v1.1.8-00D8EB?style=flat-square">
-  <img alt="Vulkan" src="https://img.shields.io/badge/GPU-Vulkan%20with%20CPU%20fallback-00D8EB?style=flat-square">
+  <img alt="Release v1.1.9" src="https://img.shields.io/badge/release-v1.1.9-00D8EB?style=flat-square">
+  <img alt="CPU only" src="https://img.shields.io/badge/engine-CPU%20only-00D8EB?style=flat-square">
   <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3ddc84?style=flat-square">
   <img alt="arm64-v8a" src="https://img.shields.io/badge/ABI-arm64--v8a-00D8EB?style=flat-square">
   <img alt="Kotlin 2.0.21" src="https://img.shields.io/badge/Kotlin-2.0.21-7f52ff?style=flat-square">
@@ -48,13 +48,13 @@ A vault of plain Markdown files, plus a local agent that can read them.
   renaming rewrites the links that point at it, and a note shows its backlink count.
   A drawer lists the tree in the order you dragged it into.
 * **The agent is local.** `llama.cpp` (v1.1.1 — `qwen35`, `qwen3next`, `qwen2`) runs a
-  GGUF model you download or import. The weights go to the phone's Vulkan GPU when it
-  has one and the switch is on, and to the CPU otherwise — the fallback happens at load
-  time, silently, and the settings screen says which one is in use. Vulkan runs in FP32
-  with the mobile-driver fast paths (FP16, integer dot product, cooperative matrices)
-  off, because on Adreno and Mali those turn a small model's logits into broken tokens.
-  Nothing is loaded until you ask the first question, and `AI OFF` frees it again — 0 MB
-  of model memory while you are only reading notes.
+  GGUF model you download or import, on the phone's CPU. There is no GPU backend and no
+  GPU switch: v1.1.9 removed Vulkan after it measured slower than the CPU on a phone,
+  ran hot, and turned a small model's answers into repeated tokens. The engine takes
+  two to four threads — one core stays with the UI, and the ceiling is what keeps the
+  phone from throttling in the middle of an answer. Nothing is loaded until you ask the
+  first question, and `AI OFF` frees it again — 0 MB of model memory while you are only
+  reading notes.
 * **Five tools, no more.** `search_notes`, `read_note`, `create_note`, `append_note`,
   `web_search`. The first four touch only the vault; the fifth sends a search string to
   DuckDuckGo and nothing else. Note text is never put in a web query — the prompt says
@@ -83,13 +83,14 @@ A vault of plain Markdown files, plus a local agent that can read them.
 Requires JDK 17, Android SDK 36, NDK `30.0.16248370` and CMake 3.22.1.
 
 ```bash
-./gradlew :app:testDebugUnitTest   # 261 unit tests, JVM only
+./gradlew :app:testDebugUnitTest   # 279 unit tests, JVM only
 ./gradlew :app:lintDebug
 ./gradlew :app:assembleDebug       # builds libcoradian_llama.so + libcoradian_whisper.so
 ./gradlew :app:assembleRelease -Pcoradian.unsignedRelease=true
 ```
 
-The native engines are built from source in `app/src/main/cpp`:
+The native engines are built from source in `app/src/main/cpp`, for arm64 only and
+for the CPU only:
 
 ```
 cpp/
@@ -97,18 +98,13 @@ cpp/
   llama-jni/            llama.cpp + ggml + the JNI bridge  -> libcoradian_llama.so
   whisper-jni/          whisper.cpp + ggml + the JNI bridge -> libcoradian_whisper.so
   llama/ whisper/       vendored sources at their pinned upstream commits
-  third_party/          Vulkan headers + spirv.hpp, at the NDK's own header version
   coradian_abi.c        the JNI ABI marker Gradle describes and packages
 ```
 
-The Vulkan backend is compiled into `libcoradian_llama.so` (`GGML_VULKAN=ON`). It needs
-three things an Android build does not have on its own, and all three are handled by
-`llama-jni/CMakeLists.txt`: the C++ Vulkan headers (vendored under `third_party/vulkan`,
-same tag as the NDK's C headers), the SPIR-V headers (`third_party/spirv`), and `glslc`,
-which the NDK ships in `shader-tools/`. The compute shaders are compiled at build time by
-ggml's own generator, a program that runs on the *build machine*, so a host C++ compiler
-is required: a `g++`/`clang++` on PATH, or a zig binary in `$ZIG` or `-DCORADIAN_ZIG=`.
-`-DCORADIAN_VULKAN=OFF` builds a CPU-only engine.
+`GGML_VULKAN` is forced `OFF` in `llama-jni/CMakeLists.txt`, so the engine builds
+without a GPU backend, without Vulkan/SPIR-V headers to vendor, and without the host
+compiler that ggml's shader generator used to need. That is most of the difference
+between v1.1.8's 28 MB APK and v1.1.9's 8 MB one.
 
 `llama.cpp` and `whisper.cpp` each define a target named `ggml` and each needs its own
 copy, so the two engines are configured as separate CMake projects and linked static
