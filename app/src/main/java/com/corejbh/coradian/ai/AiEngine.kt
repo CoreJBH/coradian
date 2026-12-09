@@ -158,7 +158,8 @@ class AiEngine(
         }
         inspectedArch = probe.takeIf { it.isNotBlank() }
 
-        val threads = (Runtime.getRuntime().availableProcessors() - 1).coerceIn(2, 6)
+        val threads = (Runtime.getRuntime().availableProcessors() - 1)
+            .coerceIn(2, CPU_THREADS_MAX)
         // The device is asked once, before any weights are read: a build with no
         // Vulkan backend, or a phone whose driver exposes no device, answers ""
         // and the model is simply loaded on the CPU.
@@ -190,7 +191,9 @@ class AiEngine(
                 reason.contains("unknown model architecture", true) ||
                     reason.contains("unsupported model architecture", true) ->
                     AiEvent.Reason.ARCH_UNSUPPORTED
-                reason.contains("allocate", true) || reason.contains("out of memory", true) ->
+                reason.contains("allocate", true) || reason.contains("out of memory", true) ||
+                    reason.contains("outofdevicememory", true) ||
+                    reason.contains("outofhostmemory", true) ->
                     AiEvent.Reason.OUT_OF_MEMORY
                 else -> AiEvent.Reason.MODEL_LOAD_FAILED
             }
@@ -214,6 +217,40 @@ class AiEngine(
      * cases where it is the only thing that knows what went wrong.
      */
     fun lastLoadDetail(): String? = LlamaBridge.lastError().takeIf { it.isNotBlank() }
+
+    /**
+     * Frees a model whose GPU layers failed mid-answer and loads the same file
+     * on the CPU.
+     *
+     * A model can load onto a Vulkan device and still fail on the first
+     * `llama_decode`: the driver builds its compute pipelines lazily, per shape,
+     * and an Adreno refused one of them with `VK_ERROR_UNKNOWN`. Since v1.1.8
+     * the engine catches that and ends the turn instead of the process; this is
+     * the other half — the question is asked again with the weights on the CPU,
+     * which the same phone already answered fine with the GPU switched off.
+     *
+     * [unload] is deliberately not used here: it sets [cancelled], which would
+     * abort the very turn that is asking for the retry.
+     */
+    private suspend fun reloadOnCpu(): Boolean = loadLock.withLock {
+        val path = loadedPath ?: return@withLock false
+        if (handle != 0L) {
+            LlamaBridge.free(handle)
+            handle = 0L
+        }
+        loadedPath = null
+        gpuState = GpuState.OFF
+        val threads = (Runtime.getRuntime().availableProcessors() - 1)
+            .coerceIn(2, CPU_THREADS_MAX)
+        val newHandle = withContext(Dispatchers.IO) {
+            LlamaBridge.load(path, CONTEXT_SIZE, threads, 512, 0)
+        }
+        if (newHandle == 0L) return@withLock false
+        handle = newHandle
+        loadedPath = path
+        gpuState = GpuState.FALLBACK
+        true
+    }
 
     /** What to show beside a load failure: an architecture name, or the engine's words. */
     fun detailFor(reason: AiEvent.Reason): String? = when (reason) {
@@ -245,7 +282,7 @@ class AiEngine(
             return@withLock
         }
 
-        val activeHandle = handle
+        var activeHandle = handle
         if (activeHandle == 0L) {
             onEvent(AiEvent.Failed(AiEvent.Reason.GENERATION_FAILED))
             return@withLock
@@ -279,6 +316,10 @@ class AiEngine(
         val usedTools = ArrayList<String>()
         val startedAt = System.currentTimeMillis()
         var final = ""
+        // One CPU retry per turn is allowed: a GPU model that fails on its first
+        // decode is reloaded without GPU layers (see [reloadOnCpu]) and the same
+        // round runs again. A second failure is reported, not retried forever.
+        var retriedOnCpu = false
         // A reasoning model is told to start its answer, not a thought: the
         // prompt closes the block before the first token (see [ThinkingMode]).
         val reasoningModel = ThinkingMode.reasons(inspectedArch, loadedPath?.let { File(it).name })
@@ -343,6 +384,18 @@ class AiEngine(
                         return@withContext
                     }
                     LlamaBridge.DECODE_FAILED -> {
+                        // The engine caught a driver exception and ended the turn
+                        // rather than the process. If the weights are on the GPU
+                        // and nothing has been shown yet, the same question is
+                        // asked again on the CPU; otherwise the turn fails as it
+                        // always did.
+                        if (!retriedOnCpu && gpuState == GpuState.ACTIVE && raw.isEmpty()) {
+                            retriedOnCpu = true
+                            if (reloadOnCpu()) {
+                                activeHandle = handle
+                                return@repeat
+                            }
+                        }
                         onEvent(AiEvent.Failed(AiEvent.Reason.GENERATION_FAILED))
                         return@withContext
                     }
@@ -475,11 +528,30 @@ class AiEngine(
         const val CONTEXT_SIZE = 4096
 
         /**
-         * "All transformer layers" for the offload: llama.cpp caps the number
-         * at the model's layer count, so a large value means the whole model
-         * and reads better than a number that has to track the architecture.
+         * The most CPU threads one turn may use.
+         *
+         * One core is always left to the UI (the `- 1` above). The ceiling is
+         * the heat control: v1.1.7 let a turn take six threads, which pinned
+         * every big core, and the phone got hot enough to throttle in the
+         * middle of an answer — which makes the turn slower, not faster. Four
+         * keeps prefill quick and leaves the throttling to longer sessions
+         * instead of every question.
          */
-        const val GPU_LAYERS = 99
+        const val CPU_THREADS_MAX = 4
+
+        /**
+         * How many transformer layers are handed to the Vulkan GPU.
+         *
+         * v1.1.7 asked for 99 — "all of them" — and an Adreno driver answered
+         * the pipelines of a fully offloaded Q4_K_M with `VK_ERROR_UNKNOWN`, so
+         * the app closed on the first question. A small partial offload touches
+         * far fewer shader paths; whatever stays on the CPU is what the phone
+         * would have run anyway, and the point of the GPU here is a cooler
+         * phone, not a faster one. If even this load fails, [load] repeats it
+         * with zero layers, and if the first decode fails [answer] does the
+         * same with [reloadOnCpu].
+         */
+        const val GPU_LAYERS = 8
 
         /**
          * Room for an answer that uses a tool and then writes the reply in the

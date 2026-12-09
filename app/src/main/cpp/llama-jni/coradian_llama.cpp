@@ -92,6 +92,35 @@ std::string take_problem() {
     return g_last_problem;
 }
 
+/** Records a short reason for the last failure.
+ *
+ * The log callback only sees what ggml prints; a C++ exception thrown out of
+ * the Vulkan backend never reaches it, so the catch blocks below put the
+ * exception's own words here instead. Kotlin reads this with nativeLastError().
+ */
+void note_problem(const std::string & text) {
+    std::lock_guard<std::mutex> lock(g_problem_mutex);
+    g_last_problem = text.size() > 400 ? text.substr(0, 400) : text;
+}
+
+/** Frees whatever a failed load already allocated.
+ *
+ * Never throws: this runs inside a catch block, and an exception escaping it
+ * would reach std::terminate() — the exact crash these catch blocks exist to
+ * prevent. A driver that refused a pipeline a moment ago can fail again while
+ * the buffers are torn down.
+ */
+void free_partial(llama_context * ctx, llama_model * model) {
+    try {
+        if (ctx != nullptr) llama_free(ctx);
+    } catch (...) {
+    }
+    try {
+        if (model != nullptr) llama_model_free(model);
+    } catch (...) {
+    }
+}
+
 // --------------------------------------------------------------- GGUF header
 //
 // Enough of the format to answer two questions without loading a gigabyte:
@@ -272,6 +301,14 @@ void install_log_callback() {
  * llama_backend_init(). So all three are set once, before any call to it. They
  * are process-wide and cheaper than a wrong answer: the engine is the only user
  * of Vulkan in this app.
+ *
+ * v1.1.8 adds a fourth: **operator fusion** (ggml-vulkan.cpp:5916, read into
+ * `device->disable_fusion` at the same moment). A fused op is a pipeline built
+ * from the shapes of two tensors; Adreno drivers rejected some of those
+ * pipelines with VK_ERROR_UNKNOWN on a Galaxy device, and the resulting
+ * `vk::SystemError` was what killed the app. The unfused path is the one ggml
+ * ships for everyone whose driver cannot build those pipelines, so it costs a
+ * little speed on the layers that were offloaded and nothing on the CPU.
  */
 void ensure_vulkan_safe_math() {
     static std::once_flag once;
@@ -279,6 +316,7 @@ void ensure_vulkan_safe_math() {
         setenv("GGML_VK_DISABLE_F16", "1", 1);
         setenv("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT", "1", 1);
         setenv("GGML_VK_DISABLE_COOPMAT", "1", 1);
+        setenv("GGML_VK_DISABLE_FUSION", "1", 1);
     });
 }
 
@@ -349,21 +387,32 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeBackendInit(JNIEnv *, jobject) {
  */
 JNIEXPORT jstring JNICALL
 Java_com_corejbh_coradian_ai_LlamaBridge_nativeGpuDevice(JNIEnv * env, jobject) {
-    install_log_callback();
-    ensure_vulkan_safe_math();
-    llama_backend_init();
-    const size_t count = ggml_backend_dev_count();
-    for (size_t i = 0; i < count; ++i) {
-        ggml_backend_dev_t device = ggml_backend_dev_get(i);
-        if (device == nullptr) continue;
-        const enum ggml_backend_dev_type type = ggml_backend_dev_type(device);
-        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) continue;
-        const char * description = ggml_backend_dev_description(device);
-        if (description != nullptr && description[0] != '\0') return to_jstring(env, description);
-        const char * name = ggml_backend_dev_name(device);
-        if (name != nullptr && name[0] != '\0') return to_jstring(env, name);
+    // Registering the Vulkan backend enumerates the driver and can throw out of
+    // vulkan.hpp on a broken one. "No GPU" is the safe answer: the app then
+    // loads the model on the CPU instead of ending the process here.
+    try {
+        install_log_callback();
+        ensure_vulkan_safe_math();
+        llama_backend_init();
+        const size_t count = ggml_backend_dev_count();
+        for (size_t i = 0; i < count; ++i) {
+            ggml_backend_dev_t device = ggml_backend_dev_get(i);
+            if (device == nullptr) continue;
+            const enum ggml_backend_dev_type type = ggml_backend_dev_type(device);
+            if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) continue;
+            const char * description = ggml_backend_dev_description(device);
+            if (description != nullptr && description[0] != '\0') return to_jstring(env, description);
+            const char * name = ggml_backend_dev_name(device);
+            if (name != nullptr && name[0] != '\0') return to_jstring(env, name);
+        }
+        return to_jstring(env, "");
+    } catch (const std::exception & e) {
+        note_problem(std::string("Vulkan device query failed: ") + e.what());
+        return to_jstring(env, "");
+    } catch (...) {
+        note_problem("Vulkan device query failed: unknown native error");
+        return to_jstring(env, "");
     }
-    return to_jstring(env, "");
 }
 
 /** The engine's own words for the last load failure, or an empty string. */
@@ -394,58 +443,86 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstri
     const std::string model_path = to_string(env, path);
     if (model_path.empty()) return 0;
 
-    install_log_callback();
-    ensure_vulkan_safe_math();
-    llama_backend_init();
-    clear_problem();
+    // Nothing below may throw across the JNI boundary.
+    //
+    // ggml-vulkan is written against vulkan.hpp's throwing API: a pipeline the
+    // driver refuses (VK_ERROR_UNKNOWN on Adreno) or a device that runs out of
+    // memory surfaces as `vk::SystemError` from
+    // `createComputePipeline(...).value` (ggml-vulkan.cpp:829). A C++ exception
+    // leaving a JNI method calls std::terminate() — the app dies with SIGABRT
+    // before Kotlin sees anything, which is exactly how v1.1.7 "just closed"
+    // when a question was asked with the GPU on. Every path out of this
+    // function is therefore inside a catch: a failed load is 0, with the
+    // exception's words kept in g_last_problem for AiEngine, which then retries
+    // the same file on the CPU and the user still gets an answer.
+    llama_model * model = nullptr;
+    llama_context * ctx = nullptr;
+    try {
+        install_log_callback();
+        ensure_vulkan_safe_math();
+        llama_backend_init();
+        clear_problem();
 
-    llama_model_params mparams = llama_model_default_params();
-    // A positive count is how many layers go to the GPU; llama.cpp clamps it to
-    // the model's own layer count, and with no GPU backend registered it simply
-    // keeps the weights where they are instead of failing.
-    mparams.n_gpu_layers = n_gpu_layers > 0 ? n_gpu_layers : 0;
-    // With `devices == nullptr` llama.cpp picks every registered backend by
-    // itself, and it keeps the Vulkan device in the model's device list even at
-    // n_gpu_layers = 0 — the host buffers and the graph still run through the
-    // phone's Vulkan driver. That is how a turn with the GPU switched off still
-    // produced `the-the-the`: the driver was doing the maths either way. An
-    // empty, null-terminated list names no device, so the model is built and run
-    // on the CPU backend alone.
-    static ggml_backend_dev_t cpu_only_devices[] = { nullptr };
-    if (mparams.n_gpu_layers <= 0) {
-        mparams.devices = cpu_only_devices;
-    }
-    mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
-    mparams.check_tensors = false;
+        llama_model_params mparams = llama_model_default_params();
+        // A positive count is how many layers go to the GPU; llama.cpp clamps it to
+        // the model's own layer count, and with no GPU backend registered it simply
+        // keeps the weights where they are instead of failing.
+        mparams.n_gpu_layers = n_gpu_layers > 0 ? n_gpu_layers : 0;
+        // With `devices == nullptr` llama.cpp picks every registered backend by
+        // itself, and it keeps the Vulkan device in the model's device list even at
+        // n_gpu_layers = 0 — the host buffers and the graph still run through the
+        // phone's Vulkan driver. That is how a turn with the GPU switched off still
+        // produced `the-the-the`: the driver was doing the maths either way. An
+        // empty, null-terminated list names no device, so the model is built and run
+        // on the CPU backend alone.
+        static ggml_backend_dev_t cpu_only_devices[] = { nullptr };
+        if (mparams.n_gpu_layers <= 0) {
+            mparams.devices = cpu_only_devices;
+        }
+        mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+        mparams.check_tensors = false;
 
-    llama_model * model = llama_model_load_from_file(model_path.c_str(), mparams);
-    if (model == nullptr) return 0;
+        model = llama_model_load_from_file(model_path.c_str(), mparams);
+        if (model == nullptr) return 0;
 
-    llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = static_cast<uint32_t>(n_ctx > 0 ? n_ctx : 4096);
-    cparams.n_batch = static_cast<uint32_t>(n_batch > 0 ? n_batch : 512);
-    cparams.n_ubatch = static_cast<uint32_t>(n_batch > 0 ? n_batch : 512);
-    cparams.n_threads = n_threads > 0 ? n_threads : 4;
-    cparams.n_threads_batch = n_threads > 0 ? n_threads : 4;
-    cparams.embeddings = false;
-    // KQV offloading follows the weights: asking for it on a CPU-only context
-    // is a no-op at best and a warning at worst.
-    cparams.offload_kqv = mparams.n_gpu_layers > 0;
-    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
-    cparams.no_perf = true;
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx = static_cast<uint32_t>(n_ctx > 0 ? n_ctx : 4096);
+        cparams.n_batch = static_cast<uint32_t>(n_batch > 0 ? n_batch : 512);
+        cparams.n_ubatch = static_cast<uint32_t>(n_batch > 0 ? n_batch : 512);
+        cparams.n_threads = n_threads > 0 ? n_threads : 4;
+        cparams.n_threads_batch = n_threads > 0 ? n_threads : 4;
+        cparams.embeddings = false;
+        // The KV cache stays in system memory even when weights are offloaded.
+        // A phone's GPU shares the host's RAM — offloading KQV there buys no
+        // memory, and on Adreno it is one more buffer the driver can fail to
+        // allocate while the model is already several gigabytes deep in the
+        // same heap. v1.1.8 keeps it on the CPU side; the layers that do run on
+        // the GPU still read it.
+        cparams.offload_kqv = false;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        cparams.no_perf = true;
 
-    llama_context * ctx = llama_init_from_model(model, cparams);
-    if (ctx == nullptr) {
-        llama_model_free(model);
+        ctx = llama_init_from_model(model, cparams);
+        if (ctx == nullptr) {
+            llama_model_free(model);
+            return 0;
+        }
+
+        auto * session = new Session();
+        session->model = model;
+        session->ctx = ctx;
+        session->vocab = llama_model_get_vocab(model);
+        session->n_ctx = static_cast<int32_t>(llama_n_ctx(ctx));
+        return static_cast<jlong>(reinterpret_cast<intptr_t>(session));
+    } catch (const std::exception & e) {
+        note_problem(std::string("Vulkan load failed: ") + e.what());
+        free_partial(ctx, model);
+        return 0;
+    } catch (...) {
+        note_problem("Vulkan load failed: unknown native error");
+        free_partial(ctx, model);
         return 0;
     }
-
-    auto * session = new Session();
-    session->model = model;
-    session->ctx = ctx;
-    session->vocab = llama_model_get_vocab(model);
-    session->n_ctx = static_cast<int32_t>(llama_n_ctx(ctx));
-    return static_cast<jlong>(reinterpret_cast<intptr_t>(session));
 }
 
 JNIEXPORT void JNICALL
@@ -458,8 +535,16 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeFree(JNIEnv *, jobject, jlong han
     for (int i = 0; i < 400 && session->busy.load(); ++i) {
         usleep(5000);
     }
-    if (session->ctx != nullptr) llama_free(session->ctx);
-    if (session->model != nullptr) llama_model_free(session->model);
+    // Teardown talks to the same driver that may have just thrown, so it is
+    // caught too: this session is being discarded either way.
+    try {
+        if (session->ctx != nullptr) llama_free(session->ctx);
+        if (session->model != nullptr) llama_model_free(session->model);
+    } catch (const std::exception & e) {
+        note_problem(std::string("native free failed: ") + e.what());
+    } catch (...) {
+        note_problem("native free failed: unknown native error");
+    }
     delete session;
 }
 
@@ -576,112 +661,138 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
     }
     session->cancel.store(false);
 
+    // The turn owns the context until this function returns, and the busy flag
+    // has to come back on every path out — including the exception path, or one
+    // failed Vulkan decode would leave the engine permanently "busy".
+    struct BusyGuard {
+        Session * session;
+        ~BusyGuard() { session->busy.store(false); }
+    } busy_guard{session};
+
     std::string output;
     std::string error;
 
-    jclass sink_class = sink != nullptr ? env->GetObjectClass(sink) : nullptr;
-    jmethodID on_token = nullptr;
-    if (sink_class != nullptr) {
-        on_token = env->GetMethodID(sink_class, "onToken", "(Ljava/lang/String;)Z");
-    }
-
-    std::vector<llama_token> tokens;
-    if (!tokenize(session->vocab, to_string(env, prompt), tokens)) {
-        session->busy.store(false);
-        return to_jstring(env, "");
-    }
-
-    const int32_t room = session->n_ctx - 16;
-    if (static_cast<int32_t>(tokens.size()) >= room) {
-        session->busy.store(false);
-        // Signal "the conversation no longer fits" to the caller.
-        return to_jstring(env, "\u0001CONTEXT_FULL");
-    }
-
-    llama_synchronize(session->ctx);
-    llama_memory_clear(llama_get_memory(session->ctx), true);
-
-    const int32_t n_batch = static_cast<int32_t>(llama_n_batch(session->ctx));
-    for (size_t offset = 0; offset < tokens.size();) {
-        if (session->cancel.load()) break;
-        const int32_t chunk = static_cast<int32_t>(
-            std::min<size_t>(static_cast<size_t>(n_batch), tokens.size() - offset));
-        llama_batch batch = llama_batch_get_one(tokens.data() + offset, chunk);
-        if (llama_decode(session->ctx, batch) != 0) {
-            error = "DECODE_FAILED";
-            break;
+    // A driver failure inside llama_decode throws out of vulkan.hpp; uncaught it
+    // would reach std::terminate() and take the app down with it. Here it ends
+    // the turn instead: the reason is kept for the settings screen, and
+    // DECODE_FAILED is the marker Kotlin already handles — on a model loaded with
+    // GPU layers it frees the handle, reloads the same file on the CPU, and asks
+    // again, so the question is answered rather than failed.
+    try {
+        jclass sink_class = sink != nullptr ? env->GetObjectClass(sink) : nullptr;
+        jmethodID on_token = nullptr;
+        if (sink_class != nullptr) {
+            on_token = env->GetMethodID(sink_class, "onToken", "(Ljava/lang/String;)Z");
         }
-        offset += static_cast<size_t>(chunk);
-    }
 
-    if (error.empty()) {
-        llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
-        sparams.no_perf = true;
-        llama_sampler * chain = llama_sampler_chain_init(sparams);
-        // Penalties come first: a small model that repeats a token drifts into
-        // Chinese characters and then loops on them. 256 tokens of history at
-        // 1.1 breaks the loop without flattening ordinary Korean vocabulary.
-        llama_sampler_chain_add(chain, llama_sampler_init_penalties(
-            llama_vocab_n_tokens(session->vocab), 256, 1.1f, 0.0f, 0.0f));
-        llama_sampler_chain_add(chain, llama_sampler_init_top_k(40));
-        llama_sampler_chain_add(chain, llama_sampler_init_top_p(top_p > 0.f ? top_p : 0.95f, 1));
-        llama_sampler_chain_add(chain,
-            llama_sampler_init_temp(temperature > 0.f ? temperature : 0.7f));
-        llama_sampler_chain_add(chain, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+        std::vector<llama_token> tokens;
+        if (!tokenize(session->vocab, to_string(env, prompt), tokens)) {
+            return to_jstring(env, "");
+        }
 
-        std::string scratch;
-        // Bytes of the last token that did not end on a codepoint boundary. They
-        // wait here for the rest of the character instead of becoming '?'.
-        std::string pending;
-        bool stopped = false;
-        for (int32_t generated = 0; generated < max_tokens; ++generated) {
+        const int32_t room = session->n_ctx - 16;
+        if (static_cast<int32_t>(tokens.size()) >= room) {
+            // Signal "the conversation no longer fits" to the caller.
+            return to_jstring(env, "\u0001CONTEXT_FULL");
+        }
+
+        llama_synchronize(session->ctx);
+        llama_memory_clear(llama_get_memory(session->ctx), true);
+
+        const int32_t n_batch = static_cast<int32_t>(llama_n_batch(session->ctx));
+        for (size_t offset = 0; offset < tokens.size();) {
             if (session->cancel.load()) break;
-
-            const llama_token id = llama_sampler_sample(chain, session->ctx, -1);
-            if (llama_vocab_is_eog(session->vocab, id)) break;
-            llama_sampler_accept(chain, id);
-
-            const char * piece = piece_of(session->vocab, id, scratch);
-            if (piece == nullptr) break;
-            const size_t piece_len = scratch.size();
-            if (piece_len > 0) {
-                pending.append(piece, piece_len);
-                // A Korean syllable is three bytes and the tokenizer may hand it
-                // over in pieces. Only a prefix that ends on a codepoint boundary
-                // is decoded and streamed; the rest waits for the next token.
-                const size_t complete = coradian::utf8::complete_prefix(pending);
-                if (complete > 0) {
-                    const std::string ready = pending.substr(0, complete);
-                    pending.erase(0, complete);
-                    output.append(ready);
-                    if (on_token != nullptr) {
-                        jstring java_piece = to_jstring(env, ready);
-                        jboolean keep_going = env->CallBooleanMethod(sink, on_token, java_piece);
-                        env->DeleteLocalRef(java_piece);
-                        if (env->ExceptionCheck()) {
-                            env->ExceptionClear();
-                            stopped = true;
-                        }
-                        if (keep_going == JNI_FALSE) stopped = true;
-                    }
-                    if (stopped) break;
-                }
+            const int32_t chunk = static_cast<int32_t>(
+                std::min<size_t>(static_cast<size_t>(n_batch), tokens.size() - offset));
+            llama_batch batch = llama_batch_get_one(tokens.data() + offset, chunk);
+            if (llama_decode(session->ctx, batch) != 0) {
+                error = "DECODE_FAILED";
+                break;
             }
-
-            llama_token next = id;
-            llama_batch batch = llama_batch_get_one(&next, 1);
-            if (llama_decode(session->ctx, batch) != 0) break;
+            offset += static_cast<size_t>(chunk);
         }
-        // `pending` can only hold the start of a character the model never
-        // finished (a stop token in the middle of a syllable). There is no text
-        // to show for it, so it is dropped rather than shown as a replacement
-        // mark — and `output` is trimmed too, so both sides agree.
-        llama_sampler_free(chain);
+
+        if (error.empty()) {
+            llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
+            sparams.no_perf = true;
+            llama_sampler * chain = llama_sampler_chain_init(sparams);
+            // The chain is freed however this block ends, so a decode that throws
+            // mid-answer does not leak a sampler chain per failed turn.
+            struct SamplerGuard {
+                llama_sampler * chain;
+                ~SamplerGuard() {
+                    if (chain != nullptr) llama_sampler_free(chain);
+                }
+            } sampler_guard{chain};
+            // Penalties come first: a small model that repeats a token drifts into
+            // Chinese characters and then loops on them. 256 tokens of history at
+            // 1.1 breaks the loop without flattening ordinary Korean vocabulary.
+            llama_sampler_chain_add(chain, llama_sampler_init_penalties(
+                llama_vocab_n_tokens(session->vocab), 256, 1.1f, 0.0f, 0.0f));
+            llama_sampler_chain_add(chain, llama_sampler_init_top_k(40));
+            llama_sampler_chain_add(chain, llama_sampler_init_top_p(top_p > 0.f ? top_p : 0.95f, 1));
+            llama_sampler_chain_add(chain,
+                llama_sampler_init_temp(temperature > 0.f ? temperature : 0.7f));
+            llama_sampler_chain_add(chain, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+
+            std::string scratch;
+            // Bytes of the last token that did not end on a codepoint boundary. They
+            // wait here for the rest of the character instead of becoming '?'.
+            std::string pending;
+            bool stopped = false;
+            for (int32_t generated = 0; generated < max_tokens; ++generated) {
+                if (session->cancel.load()) break;
+
+                const llama_token id = llama_sampler_sample(chain, session->ctx, -1);
+                if (llama_vocab_is_eog(session->vocab, id)) break;
+                llama_sampler_accept(chain, id);
+
+                const char * piece = piece_of(session->vocab, id, scratch);
+                if (piece == nullptr) break;
+                const size_t piece_len = scratch.size();
+                if (piece_len > 0) {
+                    pending.append(piece, piece_len);
+                    // A Korean syllable is three bytes and the tokenizer may hand it
+                    // over in pieces. Only a prefix that ends on a codepoint boundary
+                    // is decoded and streamed; the rest waits for the next token.
+                    const size_t complete = coradian::utf8::complete_prefix(pending);
+                    if (complete > 0) {
+                        const std::string ready = pending.substr(0, complete);
+                        pending.erase(0, complete);
+                        output.append(ready);
+                        if (on_token != nullptr) {
+                            jstring java_piece = to_jstring(env, ready);
+                            jboolean keep_going = env->CallBooleanMethod(sink, on_token, java_piece);
+                            env->DeleteLocalRef(java_piece);
+                            if (env->ExceptionCheck()) {
+                                env->ExceptionClear();
+                                stopped = true;
+                            }
+                            if (keep_going == JNI_FALSE) stopped = true;
+                        }
+                        if (stopped) break;
+                    }
+                }
+
+                llama_token next = id;
+                llama_batch batch = llama_batch_get_one(&next, 1);
+                if (llama_decode(session->ctx, batch) != 0) break;
+            }
+            // `pending` can only hold the start of a character the model never
+            // finished (a stop token in the middle of a syllable). There is no text
+            // to show for it, so it is dropped rather than shown as a replacement
+            // mark — and `output` is trimmed too, so both sides agree.
+        }
+    } catch (const std::exception & e) {
+        note_problem(std::string("Vulkan decode failed: ") + e.what());
+        error = "DECODE_FAILED";
+    } catch (...) {
+        note_problem("Vulkan decode failed: unknown native error");
+        error = "DECODE_FAILED";
     }
 
-    session->busy.store(false);
     if (!error.empty()) {
-        return to_jstring(env, "\u0001" + error);
+        return to_jstring(env, std::string("\u0001") + error);
     }
     return to_jstring(env, output);
 }
