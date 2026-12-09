@@ -124,8 +124,65 @@ fun SplashScreen(onFinished: () -> Unit) {
  * background.
  */
 object AppMark {
-    /** width / height of the mark's tight bounding box (44.4 × 60.2 in icon units). */
-    const val ASPECT = 44.4f / 60.2f
+    /**
+     * The three shapes in icon units, exactly as `res/drawable/ic_launcher_foreground.xml`
+     * draws them on its 108 × 108 canvas: the back card, the gap cut out of it, and
+     * the front card. Compose and the vector cannot share a file, so these numbers
+     * are the one place to change both, and `AppMarkTest` holds them to the box below.
+     */
+    const val BACK_LEFT = 30f
+    const val BACK_TOP = 25f
+    const val BACK_RIGHT = 70f
+    const val BACK_BOTTOM = 75f
+    const val BACK_RADIUS = 6f
+
+    const val GAP_LEFT = 35.8f
+    const val GAP_TOP = 30.8f
+    const val GAP_RIGHT = 80.2f
+    const val GAP_BOTTOM = 85.2f
+    const val GAP_RADIUS = 7f
+
+    const val FRONT_LEFT = 38f
+    const val FRONT_TOP = 33f
+    const val FRONT_RIGHT = 78f
+    const val FRONT_BOTTOM = 83f
+    const val FRONT_RADIUS = 6f
+
+    /**
+     * The mark's tight visible box: what the cards paint, with the gap's larger
+     * rect left out because it only removes pixels. x 30–78, y 25–83.
+     * (`minOf`/`maxOf` are calls and cannot stand in a `const`, so the corners are
+     * named directly; `AppMarkTest` checks they are still the tight box of all three
+     * shapes, so a card moved here without the box following fails the build.)
+     */
+    const val LEFT = BACK_LEFT
+    const val TOP = BACK_TOP
+    const val RIGHT = FRONT_RIGHT
+    const val BOTTOM = FRONT_BOTTOM
+    const val WIDTH = RIGHT - LEFT
+    const val HEIGHT = BOTTOM - TOP
+
+    /** width / height of the mark's tight bounding box (48 × 58 in icon units). */
+    const val ASPECT = WIDTH / HEIGHT
+
+    /**
+     * Where that box lands inside a canvas of [width] × [height] pixels: the
+     * largest uniform scale that fits, centred.
+     */
+    fun frame(width: Float, height: Float): Frame {
+        val scale = min(width / WIDTH, height / HEIGHT)
+        return Frame(
+            scale = scale,
+            left = (width - WIDTH * scale) / 2f - LEFT * scale,
+            top = (height - HEIGHT * scale) / 2f - TOP * scale
+        )
+    }
+
+    /** A placement: icon unit → pixel is `x * scale + left`, `y * scale + top`. */
+    data class Frame(val scale: Float, val left: Float, val top: Float) {
+        fun x(icon: Float): Float = left + icon * scale
+        fun y(icon: Float): Float = top + icon * scale
+    }
 }
 
 @Composable
@@ -134,21 +191,29 @@ fun AppMark(modifier: Modifier = Modifier) {
 }
 
 private fun DrawScope.drawAppMark() {
-    // Icon units: the 108 × 108 launcher canvas, mark occupying x 35.8–80.2,
-    // y 25–85.2.
-    val markWidth = 44.4f
-    val markHeight = 60.2f
-    val scaleFactor = min(size.width / markWidth, size.height / markHeight)
-    val left = (size.width - markWidth * scaleFactor) / 2f - 35.8f * scaleFactor
-    val top = (size.height - markHeight * scaleFactor) / 2f - 25f * scaleFactor
+    // Icon units: the 108 × 108 launcher canvas. The back card keeps the whole
+    // 30–70 it is drawn with in the vector (v1.1.10 and earlier started it at
+    // 36, which cut its left edge away), and the box the mark is centred on is
+    // what it actually paints — x 30–78, y 25–83 — not the gap's larger rect.
+    val frame = AppMark.frame(size.width, size.height)
+    val backCard = rounded(
+        AppMark.BACK_LEFT, AppMark.BACK_TOP, AppMark.BACK_RIGHT, AppMark.BACK_BOTTOM,
+        AppMark.BACK_RADIUS
+    )
+    val gap = rounded(
+        AppMark.GAP_LEFT, AppMark.GAP_TOP, AppMark.GAP_RIGHT, AppMark.GAP_BOTTOM,
+        AppMark.GAP_RADIUS
+    )
+    val frontCard = rounded(
+        AppMark.FRONT_LEFT, AppMark.FRONT_TOP, AppMark.FRONT_RIGHT, AppMark.FRONT_BOTTOM,
+        AppMark.FRONT_RADIUS
+    )
+    backCard.op(backCard, gap, PathOperation.Difference)
 
-    translate(left = left, top = top) {
-        scale(scaleFactor, pivot = Offset.Zero) {
-            val back = rounded(36f, 25f, 70f, 75f, 6f)
-            val gap = rounded(35.8f, 30.8f, 80.2f, 85.2f, 7f)
-            back.op(back, gap, PathOperation.Difference)
-            drawPath(back, Color(0xFF168296))
-            drawPath(rounded(38f, 33f, 78f, 83f, 6f), Color(0xFF00D8EB))
+    translate(left = frame.left, top = frame.top) {
+        scale(frame.scale, pivot = Offset.Zero) {
+            drawPath(backCard, Color(0xFF168296))
+            drawPath(frontCard, Color(0xFF00D8EB))
         }
     }
 }
