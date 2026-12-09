@@ -41,12 +41,17 @@ import kotlin.math.sin
  *  4. a gentle three-axis tilt (yaw ≈ 0.62, pitch ≈ 0.36, roll ≈ 0.10, all
  *     slowly breathing) and a second perspective divide on z with `d3 = 4.0`.
  *
- * The old projection divided w by 3.15 − 0.55·w, a ratio of only 1.4 between the
- * two cells, and held the tilt fixed: at one point in every revolution the
- * corners landed on top of each other and the mark collapsed into a flat square
- * with an X through it. The constants below are pinned by
- * [TesseractTest], which sweeps a full revolution and refuses any angle where
- * the sixteen corners stop being sixteen distinct points.
+ * Every one of those motions is periodic in [PERIOD], and that is load-bearing.
+ * v1.1.3 wrapped the angle at 2π while the tilt ran at 0.7, 0.5 and 0.35 times
+ * it, so the slow drift never came back to where it started: once every
+ * revolution the mark jumped to a different tilt. The screen showed it as a
+ * stutter — the cube snapping mid-turn, about every twenty-four seconds — and
+ * because the angle was also owned by each composable, a mark that was rebuilt
+ * (thinking line to speaking line, a drawer opening) restarted from its initial
+ * angle mid-revolution. The frequencies below are whole multiples of a quarter
+ * turn and the phase is wrapped at 8π, so a full cycle closes on itself, and
+ * [TesseractMarch] hands every mark the same phase, so a rebuilt mark continues
+ * where the old one was instead of jumping back.
  *
  * It drifts all the time — slowly, calmly — so the mark is alive while the user
  * reads the screen, and the same figure is used on the splash and the home
@@ -127,11 +132,21 @@ object Tesseract {
         }
     }
 
-    /** The tilt that keeps the mark off-axis and never edge-on, for a given turn. */
-    fun tilt(angle: Float): FloatArray = floatArrayOf(
-        0.62f + 0.10f * sin(angle * 0.7f),
-        0.36f + 0.08f * cos(angle * 0.5f),
-        0.10f + 0.05f * sin(angle * 0.35f)
+    /**
+     * The phase the mark advances through, wrapped at this value.
+     *
+     * Four turns of the x–w rotation, and every other motion (the y–w drift, the
+     * three tilts) completes a whole number of cycles inside it: 0.5, 0.25 and
+     * 0.75 of the phase are 4π, 2π and 6π here, all of which project the same
+     * corner set as 0. That is what makes [frame] continuous at the wrap.
+     */
+    val PERIOD: Float = 2f * PI.toFloat() * 4f
+
+    /** The tilt that keeps the mark off-axis and never edge-on, for a given phase. */
+    fun tilt(phase: Float): FloatArray = floatArrayOf(
+        0.62f + 0.10f * sin(phase * 0.5f),
+        0.36f + 0.08f * cos(phase * 0.25f),
+        0.10f + 0.05f * sin(phase * 0.75f)
     )
 
     /** Normalises a projection into the box of [radius] around the origin. */
@@ -141,10 +156,10 @@ object Tesseract {
         return points.map { Projected(it.x * scale, it.y * scale, it.depth) }
     }
 
-    /** Projects one turn of the mark, already fitted, ready to draw. */
-    fun frame(angle: Float, radius: Float): List<Projected> {
-        val tilt = tilt(angle)
-        return fit(project(angle, tilt[0], tilt[1], tilt[2], angle * 0.31f), radius)
+    /** Projects the mark at [phase] of its cycle, already fitted, ready to draw. */
+    fun frame(phase: Float, radius: Float): List<Projected> {
+        val tilt = tilt(phase)
+        return fit(project(phase, tilt[0], tilt[1], tilt[2], phase * 0.5f), radius)
     }
 }
 
@@ -153,6 +168,48 @@ private const val IDLE_DRIFT = 0.26f
 
 /** Radians per second while a model is answering: a touch livelier, still calm. */
 private const val WORKING_DRIFT = 0.34f
+
+/**
+ * The one phase every mark on screen shares.
+ *
+ * A mark is a composable that comes and goes: the small cube in the conversation
+ * is replaced by a different composable when thinking turns into speaking, and a
+ * drawer opening recomposes the screen under it. If each one owned its angle, a
+ * rebuild would start the turn over — visibly, mid-revolution. The phase is kept
+ * here instead, advanced once per frame whichever mark happens to draw first, so
+ * a mark that appears continues the motion the screen already had.
+ *
+ * The advance is integrated rather than derived from the clock because the speed
+ * depends on whether the phone is thinking, and a phase of `speed × time` would
+ * jump the moment that changed.
+ */
+internal object TesseractMarch {
+
+    private var phase = 0.62f
+    private var lastNanos = 0L
+
+    /** The current phase, without advancing it. */
+    @Synchronized
+    fun current(): Float = phase
+
+    /**
+     * Advances the shared phase to [nowNanos] and returns it. Two marks drawing
+     * the same frame both call this; the second sees no elapsed time and only
+     * reads the value the first one left.
+     */
+    @Synchronized
+    fun advance(nowNanos: Long, working: Boolean): Float {
+        if (lastNanos != 0L && nowNanos > lastNanos) {
+            // A long gap (the screen was off, the app was in the background) is a
+            // pause, not a jump: the mark resumes where it stopped.
+            val seconds = ((nowNanos - lastNanos).coerceAtMost(64_000_000L)) / 1_000_000_000f
+            phase += seconds * (if (working) WORKING_DRIFT else IDLE_DRIFT)
+            if (phase >= Tesseract.PERIOD) phase -= Tesseract.PERIOD
+        }
+        lastNanos = nowNanos
+        return phase
+    }
+}
 
 /**
  * Draws [Tesseract] and keeps it drifting.
@@ -175,41 +232,40 @@ fun Tesseract(
     glow: Boolean = true,
     stroke: Dp = 1.05.dp
 ) {
-    var angle by remember { mutableFloatStateOf(0.62f) }
-    var breathing by remember { mutableFloatStateOf(0f) }
+    // Seeded from the shared phase, not from a constant: a mark that is rebuilt
+    // (or scrolled back into view) appears at the angle the others are at.
+    var phase by remember { mutableFloatStateOf(TesseractMarch.current()) }
     val active = rememberUpdatedState(working)
     val strokePx = with(LocalDensity.current) { stroke.toPx() }
 
     LaunchedEffect(Unit) {
-        var last = withFrameMillis { it }
         while (true) {
             withFrameMillis { now ->
-                val delta = ((now - last).coerceAtMost(64L)) / 1000f
-                last = now
-                val speed = if (active.value) WORKING_DRIFT else IDLE_DRIFT
-                angle = (angle + delta * speed) % (2f * PI.toFloat())
-                breathing = (breathing + delta * 0.9f) % (2f * PI.toFloat())
+                // Millis, not nanos: the frame clock only needs frame identity
+                // here, and the shared march keeps sub-frame time itself.
+                phase = TesseractMarch.advance(now * 1_000_000L, active.value)
             }
         }
     }
 
     Canvas(modifier) {
-        drawTesseract(angle, strokePx, glow, breathing)
+        drawTesseract(phase, strokePx, glow)
     }
 }
 
 private fun DrawScope.drawTesseract(
-    angle: Float,
+    phase: Float,
     strokePx: Float,
-    glow: Boolean,
-    breathing: Float
+    glow: Boolean
 ) {
     val radius = size.minDimension * 0.46f
     val center = Offset(size.width / 2f, size.height / 2f)
-    val fitted = Tesseract.frame(angle, radius)
+    val fitted = Tesseract.frame(phase, radius)
     val points = fitted.map { Offset(center.x + it.x, center.y + it.y) to it }
 
-    val pulse = if (glow) 0.92f + 0.08f * sin(breathing) else 1f
+    // Two breaths per cycle: an even number keeps the pulse continuous at the
+    // wrap of the phase, like every other motion here.
+    val pulse = if (glow) 0.92f + 0.08f * sin(phase * 2f) else 1f
 
     // A faint halo so the mark sits on the black field instead of floating on it.
     if (glow) {

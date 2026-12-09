@@ -88,6 +88,27 @@ class AiEngine(
     private var handle: Long = 0L
     private var loadedPath: String? = null
 
+    /** Where the current weights went, and the device that took them. */
+    @Volatile
+    private var gpuState: GpuState = GpuState.OFF
+
+    @Volatile
+    private var gpuName: String? = null
+
+    /**
+     * How the last load put the weights in memory.
+     *
+     * [OFF] — the user turned GPU acceleration off, or no model is loaded.
+     * [ACTIVE] — the weights are on the Vulkan GPU named by [gpuDeviceName].
+     * [FALLBACK] — the GPU was asked for and failed; the answer still runs, on
+     * the CPU. [UNSUPPORTED] — the GPU was asked for and this phone has none.
+     */
+    enum class GpuState { OFF, ACTIVE, FALLBACK, UNSUPPORTED }
+
+    fun gpuState(): GpuState = gpuState
+
+    fun gpuDeviceName(): String? = gpuName
+
     /** The architecture the last inspected model file declares, when it had one. */
     @Volatile
     private var inspectedArch: String? = null
@@ -107,6 +128,7 @@ class AiEngine(
             handle = 0L
             loadedPath = null
         }
+        gpuState = GpuState.OFF
     }
 
     fun cancel() {
@@ -137,10 +159,32 @@ class AiEngine(
         inspectedArch = probe.takeIf { it.isNotBlank() }
 
         val threads = (Runtime.getRuntime().availableProcessors() - 1).coerceIn(2, 6)
-        val newHandle = withContext(Dispatchers.IO) {
-            LlamaBridge.load(file.absolutePath, CONTEXT_SIZE, threads, 512)
+        // The device is asked once, before any weights are read: a build with no
+        // Vulkan backend, or a phone whose driver exposes no device, answers ""
+        // and the model is simply loaded on the CPU.
+        val gpuWanted = settings.gpuEnabled
+        val device = if (gpuWanted) {
+            withContext(Dispatchers.IO) { LlamaBridge.gpuDevice() }
+        } else {
+            ""
+        }
+        val layers = if (gpuWanted && device.isNotEmpty()) GPU_LAYERS else 0
+        var newHandle = withContext(Dispatchers.IO) {
+            LlamaBridge.load(file.absolutePath, CONTEXT_SIZE, threads, 512, layers)
+        }
+        var fellBack = false
+        if (newHandle == 0L && layers > 0) {
+            // A GPU that reports a device can still refuse the model (a driver
+            // out of memory, a quantisation the shaders do not cover). The
+            // question must still be answered, so the load is repeated with the
+            // weights on the CPU instead of becoming a failed turn.
+            newHandle = withContext(Dispatchers.IO) {
+                LlamaBridge.load(file.absolutePath, CONTEXT_SIZE, threads, 512, 0)
+            }
+            fellBack = newHandle != 0L
         }
         if (newHandle == 0L) {
+            gpuState = GpuState.OFF
             val reason = LlamaBridge.lastError()
             return when {
                 reason.contains("unknown model architecture", true) ||
@@ -150,6 +194,13 @@ class AiEngine(
                     AiEvent.Reason.OUT_OF_MEMORY
                 else -> AiEvent.Reason.MODEL_LOAD_FAILED
             }
+        }
+        gpuName = device.takeIf { it.isNotEmpty() }
+        gpuState = when {
+            !gpuWanted -> GpuState.OFF
+            device.isEmpty() -> GpuState.UNSUPPORTED
+            fellBack -> GpuState.FALLBACK
+            else -> GpuState.ACTIVE
         }
         handle = newHandle
         loadedPath = file.absolutePath
@@ -201,15 +252,21 @@ class AiEngine(
         }
 
         val tools = AgentTools(vault, webEnabled = { webEnabled })
-        val snapshot = vault.snapshot()
         val turns = history.filter { it.role == "user" || it.role == "assistant" }
         // Read the vault before the model writes anything. A 2B model on a phone
         // does not reliably decide to call search_notes, and when it does not it
         // answers from nowhere; the search that fills this turn's context is the
         // same one the tool would run, so the note is already in front of it.
         val question = turns.lastOrNull { it.role == "user" }?.content.orEmpty()
-        val hits = if (question.isBlank()) emptyList() else
-            vault.rankedSearch(question, snapshot.notes, limit = 12)
+        // Both the snapshot and the ranked search walk every note on disk and
+        // score it; on a phone with a few hundred notes that is tens of
+        // milliseconds on the main thread, exactly while the answer is being
+        // asked for. They are pure reads, so they run on the default pool.
+        val (snapshot, hits) = withContext(Dispatchers.Default) {
+            val snapshot = vault.snapshot()
+            snapshot to if (question.isBlank()) emptyList()
+            else vault.rankedSearch(question, snapshot.notes, limit = 12)
+        }
         val conversation = buildConversation(
             handle = activeHandle,
             language = language,
@@ -416,6 +473,13 @@ class AiEngine(
 
     companion object {
         const val CONTEXT_SIZE = 4096
+
+        /**
+         * "All transformer layers" for the offload: llama.cpp caps the number
+         * at the model's layer count, so a large value means the whole model
+         * and reads better than a number that has to track the architecture.
+         */
+        const val GPU_LAYERS = 99
 
         /**
          * Room for an answer that uses a tool and then writes the reply in the

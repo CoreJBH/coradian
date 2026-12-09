@@ -26,8 +26,33 @@ object LlamaBridge {
 
     fun available(): Boolean = NativeLoader.llama
 
-    fun load(path: String, contextSize: Int, threads: Int, batch: Int = 512): Long =
-        nativeLoad(path, contextSize, threads, batch)
+    /**
+     * Loads a model.
+     *
+     * [gpuLayers] is how many transformer layers are handed to the GPU: a large
+     * number (99) means "all of them", 0 means the CPU only. The engine itself
+     * decides whether it can honour that: a build with the Vulkan backend and a
+     * device that reports one offloads, and anything else keeps the weights on
+     * the CPU instead of failing the load.
+     */
+    fun load(
+        path: String,
+        contextSize: Int,
+        threads: Int,
+        batch: Int = 512,
+        gpuLayers: Int = 0
+    ): Long = nativeLoad(path, contextSize, threads, batch, gpuLayers)
+
+    /**
+     * The GPU the engine can offload to (`Adreno (TM) 740`, `Mali-G715`), or an
+     * empty string when this build has no Vulkan backend or the device has no
+     * Vulkan GPU. Asked after [nativeBackendInit]; it never loads a model.
+     */
+    fun gpuDevice(): String = if (available()) nativeGpuDevice() else ""
+
+    fun backendInit() {
+        if (available()) nativeBackendInit()
+    }
 
     fun free(handle: Long) {
         if (handle != 0L) nativeFree(handle)
@@ -76,7 +101,15 @@ object LlamaBridge {
     const val FILE_EMPTY: String = "FILE_EMPTY"
     const val NOT_GGUF: String = "NOT_GGUF"
 
-    private external fun nativeLoad(path: String, contextSize: Int, threads: Int, batch: Int): Long
+    private external fun nativeLoad(
+        path: String,
+        contextSize: Int,
+        threads: Int,
+        batch: Int,
+        gpuLayers: Int
+    ): Long
+    private external fun nativeBackendInit()
+    private external fun nativeGpuDevice(): String
     private external fun nativeLastError(): String
     private external fun nativeInspectModel(path: String): String
     private external fun nativeFree(handle: Long)
@@ -124,7 +157,7 @@ object NativeLoader {
         }
     }
 
-    const val COARDIAN_ABI = 3
+    const val COARDIAN_ABI = 4
 
     private fun load(name: String): Boolean = try {
         System.loadLibrary(name)

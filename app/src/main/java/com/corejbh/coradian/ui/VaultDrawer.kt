@@ -1,11 +1,8 @@
 package com.corejbh.coradian.ui
 
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -28,23 +25,28 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -61,6 +63,7 @@ import com.corejbh.coradian.ui.theme.Ink
 import com.corejbh.coradian.ui.theme.LabelStyle
 import com.corejbh.coradian.ui.theme.MetaStyle
 import com.corejbh.coradian.ui.theme.Mono
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
@@ -78,6 +81,8 @@ fun VaultDrawer(
     open: Boolean,
     state: CoradianUiState,
     onClose: () -> Unit,
+    onOpen: () -> Unit = {},
+    edgeSwipeEnabled: Boolean = true,
     onOpenNote: (Note) -> Unit,
     onCreateNote: (String?) -> Unit,
     onCreateFolder: (String) -> Unit,
@@ -94,31 +99,105 @@ fun VaultDrawer(
     val strings = state.strings
     val expanded = remember { mutableStateMapOf<String, Boolean>() }
     var query by remember { mutableStateOf("") }
-    Box(Modifier.fillMaxSize()) {
-        AnimatedVisibility(
-            visible = open,
-            enter = fadeIn(tween(160)),
-            exit = fadeOut(tween(160))
-        ) {
+
+    // The drawer is one surface that moves, not a surface that appears. Its
+    // position is a single value between 0 (open) and 1 (off screen to the left):
+    // a swipe moves it with the finger, and a release or the open flag settles it
+    // to one end with an animation. v1.1.3 could only be opened from the button
+    // in the top bar — the AnimatedVisibility it used reacted to the flag and had
+    // nothing to drag — so a left-to-right swipe on the home screen did nothing.
+    val scope = rememberCoroutineScope()
+    val drawerWidth = 292.dp
+    val widthPx = with(LocalDensity.current) { drawerWidth.toPx() }
+    val progress = remember { Animatable(if (open) 0f else 1f) }
+    var swiping by remember { mutableStateOf(false) }
+    val scrimInteraction = remember { MutableInteractionSource() }
+
+    LaunchedEffect(open) {
+        if (!swiping) {
+            progress.animateTo(
+                if (open) 0f else 1f,
+                tween(240, easing = FastOutSlowInEasing)
+            )
+        }
+        if (!open) {
+            // The tree starts clean the next time it slides out.
+            query = ""
+            expanded.clear()
+        }
+    }
+
+    fun settle() {
+        swiping = false
+        val shouldOpen = progress.value < 0.5f
+        scope.launch {
+            progress.animateTo(
+                if (shouldOpen) 0f else 1f,
+                tween(220, easing = FastOutSlowInEasing)
+            )
+            if (shouldOpen) onOpen() else onClose()
+        }
+    }
+
+    // One gesture for both directions: on the edge of a closed screen it pulls
+    // the drawer out, on the drawer itself it pushes it back. The vertical scroll
+    // of the tree is untouched because only horizontal drags are claimed.
+    val swipe = Modifier.pointerInput(widthPx) {
+        detectHorizontalDragGestures(
+            onDragStart = { swiping = true },
+            onHorizontalDrag = { change, amount ->
+                change.consume()
+                scope.launch {
+                    progress.snapTo((progress.value + amount / widthPx).coerceIn(0f, 1f))
+                }
+            },
+            onDragEnd = { settle() },
+            onDragCancel = {
+                swiping = false
+                scope.launch {
+                    progress.animateTo(if (open) 0f else 1f, tween(220))
+                }
+            }
+        )
+    }
+
+    Box(Modifier.fillMaxSize().clipToBounds()) {
+        // Scrim: drawn while any part of the drawer is on screen, and only
+        // clickable once the drawer is open, so a tap on a closed screen is not
+        // swallowed by an invisible layer.
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer { alpha = 1f - progress.value }
+                .background(Ink.Night.copy(alpha = 0.55f))
+                .clickable(
+                    enabled = open,
+                    interactionSource = scrimInteraction,
+                    indication = null,
+                    onClick = onClose
+                )
+        )
+
+        // The pull edge, only while the drawer is closed and only on the screen
+        // that owns the drawer.
+        if (edgeSwipeEnabled && !open) {
             Box(
                 Modifier
-                    .fillMaxSize()
-                    .background(Ink.Night.copy(alpha = 0.55f))
-                    .clickable(onClick = onClose)
+                    .align(Alignment.CenterStart)
+                    .fillMaxHeight()
+                    .width(24.dp)
+                    .then(swipe)
             )
         }
 
-        AnimatedVisibility(
-            visible = open,
-            enter = slideInHorizontally(tween(220)) { -it },
-            exit = slideOutHorizontally(tween(200)) { -it }
-        ) {
-            Column(
-                Modifier
-                    .width(292.dp)
-                    .fillMaxHeight()
-                    .background(Ink.PanelRaised)
-                    .windowInsetsPadding(WindowInsets.safeDrawing)
+        Column(
+            Modifier
+                .width(drawerWidth)
+                .fillMaxHeight()
+                .graphicsLayer { translationX = -widthPx * progress.value }
+                .background(Ink.PanelRaised)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .then(if (open) swipe else Modifier)
             ) {
                 Row(
                     Modifier
@@ -328,7 +407,6 @@ fun VaultDrawer(
             }
         }
     }
-}
 
 @Composable
 private fun StatePill(label: String, active: Boolean, onClick: () -> Unit) {

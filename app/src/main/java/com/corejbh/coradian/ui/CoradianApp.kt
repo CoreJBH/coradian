@@ -83,7 +83,7 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
         }
     }
 
-    val activeNote = notePath?.let { path -> state.notes.firstOrNull { it.path == path } }
+    val activeNote = NoteOpening.resolve(state.notes, notePath)
 
     BackHandler(enabled = drawerOpen) { drawerOpen = false }
     BackHandler(enabled = !drawerOpen && route != "home") {
@@ -100,6 +100,7 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                     onBack = { route = "home" },
                     onSetLanguage = viewModel::setLanguage,
                     onToggleAi = viewModel::setAiEnabled,
+                    onToggleGpu = viewModel::setGpuEnabled,
                     onToggleWeb = viewModel::setWebEnabled,
                     onOpenShop = { route = "models" },
                     onUnload = viewModel::unloadModel,
@@ -166,7 +167,10 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                 else -> HomeScreen(
                     state = state,
                     onOpenDrawer = { drawerOpen = true },
-                    onNewNote = { promptNewNoteActive = true },
+                    onNewNote = {
+                        promptNewNote = null
+                        promptNewNoteActive = true
+                    },
                     onOpenSettings = { route = "settings" },
                     onOpenNote = { note ->
                         notePath = note.path
@@ -197,6 +201,10 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                 open = drawerOpen,
                 state = state,
                 onClose = { drawerOpen = false },
+                onOpen = { drawerOpen = true },
+                // The drawer belongs to the home screen: a note or a settings
+                // page keeps its own horizontal gestures to itself.
+                edgeSwipeEnabled = route == "home",
                 onOpenNote = { note ->
                     drawerOpen = false
                     notePath = note.path

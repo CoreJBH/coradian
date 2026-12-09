@@ -256,7 +256,12 @@ private fun Typewriter(
 @Composable
 private fun ChatList(state: CoradianUiState) {
     val listState = rememberLazyListState()
-    LaunchedEffect(state.chat.size, state.chat.lastOrNull()?.text?.length) {
+    // Following the streaming answer is keyed to a coarse step, not to every
+    // character: a scroll per token made the list re-measure ~30 times a second
+    // while the model was writing, which is exactly when the mark above is meant
+    // to be turning smoothly.
+    val lastLengthStep = state.chat.lastOrNull()?.text?.length?.div(96)
+    LaunchedEffect(state.chat.size, lastLengthStep) {
         if (state.chat.isNotEmpty()) listState.scrollToItem(state.chat.size - 1)
     }
     LazyColumn(

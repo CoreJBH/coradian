@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include "llama.h"
+#include "ggml-backend.h"
 #include "utf8.h"
 
 namespace {
@@ -297,6 +298,29 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeBackendInit(JNIEnv *, jobject) {
     llama_backend_init();
 }
 
+/**
+ * The GPU the engine can offload to, by name, or an empty string.
+ *
+ * The answer comes from the backends llama.cpp registered, not from a package
+ * name: a build without the Vulkan backend registers none, and a phone whose
+ * driver exposes no Vulkan device registers no GPU either. Both cases are the
+ * same to the app — it loads on the CPU and says so.
+ */
+JNIEXPORT jstring JNICALL
+Java_com_corejbh_coradian_ai_LlamaBridge_nativeGpuDevice(JNIEnv * env, jobject) {
+    install_log_callback();
+    llama_backend_init();
+    const size_t count = ggml_backend_dev_count();
+    for (size_t i = 0; i < count; ++i) {
+        ggml_backend_dev_t device = ggml_backend_dev_get(i);
+        if (device == nullptr) continue;
+        if (ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU) continue;
+        const char * name = ggml_backend_dev_name(device);
+        if (name != nullptr && name[0] != '\0') return to_jstring(env, name);
+    }
+    return to_jstring(env, "");
+}
+
 /** The engine's own words for the last load failure, or an empty string. */
 JNIEXPORT jstring JNICALL
 Java_com_corejbh_coradian_ai_LlamaBridge_nativeLastError(JNIEnv * env, jobject) {
@@ -320,7 +344,8 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeInspectModel(JNIEnv * env, jobjec
 
 JNIEXPORT jlong JNICALL
 Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstring path,
-                                                    jint n_ctx, jint n_threads, jint n_batch) {
+                                                    jint n_ctx, jint n_threads, jint n_batch,
+                                                    jint n_gpu_layers) {
     const std::string model_path = to_string(env, path);
     if (model_path.empty()) return 0;
 
@@ -329,7 +354,10 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstri
     clear_problem();
 
     llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = 0;
+    // A positive count is how many layers go to the GPU; llama.cpp clamps it to
+    // the model's own layer count, and with no GPU backend registered it simply
+    // keeps the weights where they are instead of failing.
+    mparams.n_gpu_layers = n_gpu_layers > 0 ? n_gpu_layers : 0;
     mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
     mparams.check_tensors = false;
 
@@ -343,7 +371,9 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstri
     cparams.n_threads = n_threads > 0 ? n_threads : 4;
     cparams.n_threads_batch = n_threads > 0 ? n_threads : 4;
     cparams.embeddings = false;
-    cparams.offload_kqv = false;
+    // KQV offloading follows the weights: asking for it on a CPU-only context
+    // is a no-op at best and a warning at worst.
+    cparams.offload_kqv = mparams.n_gpu_layers > 0;
     cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cparams.no_perf = true;
 

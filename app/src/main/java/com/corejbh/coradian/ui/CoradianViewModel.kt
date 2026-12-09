@@ -70,6 +70,10 @@ data class CoradianUiState(
     val totalBytes: Long = 0,
     val aiEnabled: Boolean = true,
     val webEnabled: Boolean = true,
+    val gpuEnabled: Boolean = true,
+    /** Where the loaded weights actually are; [gpuName] is the device that took them. */
+    val gpuState: AiEngine.GpuState = AiEngine.GpuState.OFF,
+    val gpuName: String? = null,
     val chat: List<ChatEntry> = emptyList(),
     val status: AiStatus = AiStatus.IDLE,
     val activeTool: String? = null,
@@ -116,6 +120,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
             language = settings.languageOrDefault(),
             aiEnabled = settings.aiEnabled,
             webEnabled = settings.webEnabled,
+            gpuEnabled = settings.gpuEnabled,
             modelName = settings.llamaModel,
             whisperName = settings.whisperModel,
             whisperLanguage = settings.whisperLanguage,
@@ -139,16 +144,25 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
     // ------------------------------------------------------------------ vault
 
     fun refresh() {
-        viewModelScope.launch {
-            val snapshot = withContext(Dispatchers.IO) { vault.snapshot() }
-            _state.update {
-                it.copy(
-                    notes = snapshot.notes,
-                    folders = snapshot.folders,
-                    index = snapshot.index,
-                    totalBytes = snapshot.totalBytes
-                )
-            }
+        viewModelScope.launch { refreshNow() }
+    }
+
+    /**
+     * Rebuilds the snapshot and *waits* for it.
+     *
+     * Anything that navigates has to see the vault as it is after the write: the
+     * editor route resolves its note out of [CoradianUiState.notes], so a note
+     * created a moment ago is invisible until this returns.
+     */
+    private suspend fun refreshNow() {
+        val snapshot = withContext(Dispatchers.IO) { vault.snapshot() }
+        _state.update {
+            it.copy(
+                notes = snapshot.notes,
+                folders = snapshot.folders,
+                index = snapshot.index,
+                totalBytes = snapshot.totalBytes
+            )
         }
     }
 
@@ -172,7 +186,11 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
     fun createNote(title: String, folder: String?, onCreated: (Note?) -> Unit = {}) {
         viewModelScope.launch {
             val created = withContext(Dispatchers.IO) { vault.create(title, folder) }
-            refresh()
+            // v1.1.3 fired the callback while the refresh was still running, so
+            // the editor route found no note, gave up, and dropped the user back
+            // on the home screen. The snapshot is rebuilt first, and only then is
+            // the note opened.
+            refreshNow()
             onCreated(created)
         }
     }
@@ -295,6 +313,25 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun setGpuEnabled(enabled: Boolean) {
+        settings.gpuEnabled = enabled
+        _state.update {
+            it.copy(
+                gpuEnabled = enabled,
+                gpuState = if (enabled) it.gpuState else AiEngine.GpuState.OFF,
+                gpuName = if (enabled) it.gpuName else null
+            )
+        }
+        // Placement is decided when a model is loaded, so a model already in
+        // memory keeps the old one until it is loaded again. It is released now
+        // and reloaded at the next question, which is also when a GPU that was
+        // only switched on gets its chance.
+        viewModelScope.launch(Dispatchers.IO) { engine.unload() }
+        _state.update {
+            it.copy(modelName = settings.llamaModel, status = AiStatus.IDLE, activeTool = null)
+        }
+    }
+
     fun setWebEnabled(enabled: Boolean) {
         settings.webEnabled = enabled
         _state.update { it.copy(webEnabled = enabled) }
@@ -389,7 +426,14 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         when (event) {
             AiEvent.LoadingModel -> {
                 updateEntry(answerId) { it.copy(streaming = true) }
-                _state.update { it.copy(status = AiStatus.LOADING, modelName = engine.loadedModelName()) }
+                _state.update {
+                    it.copy(
+                        status = AiStatus.LOADING,
+                        modelName = engine.loadedModelName(),
+                        gpuState = engine.gpuState(),
+                        gpuName = engine.gpuDeviceName()
+                    )
+                }
             }
             is AiEvent.Token -> {
                 updateEntry(answerId) { entry -> entry.copy(text = entry.text + event.text, failed = false) }
@@ -441,7 +485,9 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
                     it.copy(
                         status = AiStatus.IDLE,
                         activeTool = null,
-                        modelName = engine.loadedModelName() ?: it.modelName
+                        modelName = engine.loadedModelName() ?: it.modelName,
+                        gpuState = engine.gpuState(),
+                        gpuName = engine.gpuDeviceName()
                     )
                 }
             }

@@ -202,10 +202,18 @@ if (Vulkan_FOUND)
         CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/$<CONFIG>
                    -DCMAKE_INSTALL_BINDIR=.
                    -DCMAKE_BUILD_TYPE=$<CONFIG>
+                   # Coradian: the host project runs as its own configure, and
+                   # left to itself it cannot find the build tool this build was
+                   # given (an NDK build hands CMake an absolute ninja). Both
+                   # are passed down so the shader generator is built with it.
+                   -DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}
                    ${VULKAN_SHADER_GEN_CMAKE_ARGS}
 
         BUILD_COMMAND ${CMAKE_COMMAND} --build . --config $<CONFIG>
         BUILD_ALWAYS  TRUE
+        # Coradian: the host project is configured with the generator this build
+        # uses, not the platform default (which may not exist on the machine).
+        CMAKE_GENERATOR ${CMAKE_GENERATOR}
 
         # NOTE: When DESTDIR is set using Makefile generators and
         # "make install" triggers the build step, vulkan-shaders-gen
