@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -254,6 +255,33 @@ void install_log_callback() {
     llama_log_set(log_callback, nullptr);
 }
 
+/**
+ * Keeps the Vulkan backend out of the answer's arithmetic.
+ *
+ * Three features of ggml-vulkan are wrong on mobile drivers — Adreno and Mali —
+ * in a way that shows up as broken tokens rather than as a crash:
+ *
+ * - **FP16 storage and compute.** The backend promotes its buffers to 16-bit
+ *   floats when it can, and a small model's logits (Qwen3.5 among them) overrun
+ *   half precision: the answer comes out as `12-12-12-12-…` instead of words.
+ * - **The 4×8 integer dot product**, whose layout some drivers execute wrongly.
+ * - **Cooperative matrices**, which these drivers support partially.
+ *
+ * ggml-vulkan already reads a variable for each of them and falls back to the
+ * plain path, but only while it registers its devices, which happens inside
+ * llama_backend_init(). So all three are set once, before any call to it. They
+ * are process-wide and cheaper than a wrong answer: the engine is the only user
+ * of Vulkan in this app.
+ */
+void ensure_vulkan_safe_math() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        setenv("GGML_VK_DISABLE_F16", "1", 1);
+        setenv("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT", "1", 1);
+        setenv("GGML_VK_DISABLE_COOPMAT", "1", 1);
+    });
+}
+
 // Tokenizes into `out`; returns false when the prompt does not fit.
 bool tokenize(const llama_vocab * vocab, const std::string & text, std::vector<llama_token> & out) {
     int32_t needed = llama_tokenize(vocab, text.c_str(), static_cast<int32_t>(text.size()),
@@ -295,6 +323,7 @@ extern "C" {
 JNIEXPORT void JNICALL
 Java_com_corejbh_coradian_ai_LlamaBridge_nativeBackendInit(JNIEnv *, jobject) {
     install_log_callback();
+    ensure_vulkan_safe_math();
     llama_backend_init();
 }
 
@@ -309,6 +338,7 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeBackendInit(JNIEnv *, jobject) {
 JNIEXPORT jstring JNICALL
 Java_com_corejbh_coradian_ai_LlamaBridge_nativeGpuDevice(JNIEnv * env, jobject) {
     install_log_callback();
+    ensure_vulkan_safe_math();
     llama_backend_init();
     const size_t count = ggml_backend_dev_count();
     for (size_t i = 0; i < count; ++i) {
@@ -350,6 +380,7 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstri
     if (model_path.empty()) return 0;
 
     install_log_callback();
+    ensure_vulkan_safe_math();
     llama_backend_init();
     clear_problem();
 
@@ -358,6 +389,17 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstri
     // the model's own layer count, and with no GPU backend registered it simply
     // keeps the weights where they are instead of failing.
     mparams.n_gpu_layers = n_gpu_layers > 0 ? n_gpu_layers : 0;
+    // With `devices == nullptr` llama.cpp picks every registered backend by
+    // itself, and it keeps the Vulkan device in the model's device list even at
+    // n_gpu_layers = 0 — the host buffers and the graph still run through the
+    // phone's Vulkan driver. That is how a turn with the GPU switched off still
+    // produced `the-the-the`: the driver was doing the maths either way. An
+    // empty, null-terminated list names no device, so the model is built and run
+    // on the CPU backend alone.
+    static ggml_backend_dev_t cpu_only_devices[] = { nullptr };
+    if (mparams.n_gpu_layers <= 0) {
+        mparams.devices = cpu_only_devices;
+    }
     mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
     mparams.check_tensors = false;
 

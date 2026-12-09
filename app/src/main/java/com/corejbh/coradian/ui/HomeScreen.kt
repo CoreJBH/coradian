@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -83,26 +84,21 @@ fun HomeScreen(
     modifier: Modifier = Modifier
 ) {
     val strings = state.strings
-    var menuOpen by remember { mutableStateOf(false) }
     var input by remember { mutableStateOf("") }
     val focus = remember { FocusRequester() }
 
     Column(modifier.fillMaxSize().imePadding()) {
         HomeTopBar(
+            strings = strings,
             onOpenDrawer = onOpenDrawer,
             onNewNote = onNewNote,
-            onMenu = { menuOpen = true },
+            onNewChat = onNewChat,
+            onImport = onImport,
+            onExport = onExport,
+            onOpenSettings = onOpenSettings,
             onRefreshChat = if (state.chat.isNotEmpty()) onNewChat else null,
             refreshLabel = strings.refresh
         )
-        Box {
-            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                MenuItem(strings.newChat) { menuOpen = false; onNewChat() }
-                MenuItem(strings.importVault) { menuOpen = false; onImport() }
-                MenuItem(strings.exportVault) { menuOpen = false; onExport() }
-                MenuItem(strings.settings) { menuOpen = false; onOpenSettings() }
-            }
-        }
 
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (!state.aiEnabled) {
@@ -146,12 +142,21 @@ private fun MenuItem(label: String, onClick: () -> Unit) {
 
 @Composable
 private fun HomeTopBar(
+    strings: Strings,
     onOpenDrawer: () -> Unit,
     onNewNote: () -> Unit,
-    onMenu: () -> Unit,
+    onNewChat: () -> Unit,
+    onImport: () -> Unit,
+    onExport: () -> Unit,
+    onOpenSettings: () -> Unit,
     onRefreshChat: (() -> Unit)? = null,
     refreshLabel: String = ""
 ) {
+    // The menu is anchored to the glyph that opens it. It used to be a sibling of
+    // this row, inside a Box at the start of the screen's Column, so a tap on `⋮`
+    // unfolded it under the sidebar button on the far left instead of under the
+    // button the finger had just touched.
+    var menuOpen by remember { mutableStateOf(false) }
     Row(
         Modifier
             .fillMaxWidth()
@@ -159,7 +164,19 @@ private fun HomeTopBar(
             .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        GlyphIcon(Glyph.SIDEBAR, "Open vault", tint = Ink.Cyan, onClick = onOpenDrawer)
+        // A 48 dp target around a 24 dp mark, pulled 12 dp left so the mark
+        // stays exactly where the design puts it. v1.1.5 clicked on the glyph
+        // itself — 24 dp, half the minimum a thumb can find — and a 24 dp drag
+        // strip that could not be seen sat on top of two thirds of it.
+        Box(
+            Modifier
+                .offset(x = (-12).dp)
+                .size(48.dp)
+                .clickable(onClick = onOpenDrawer),
+            contentAlignment = Alignment.Center
+        ) {
+            GlyphIcon(Glyph.SIDEBAR, "Open vault", tint = Ink.Cyan)
+        }
         Spacer(Modifier.weight(1f))
         // A conversation can be wiped from here as well as from the menu: one
         // tap back to the blank mark and the welcome line.
@@ -169,7 +186,15 @@ private fun HomeTopBar(
         }
         GlyphIcon(Glyph.PLUS, "New note", tint = Ink.Muted, onClick = onNewNote)
         Spacer(Modifier.width(20.dp))
-        GlyphIcon(Glyph.DOTS, "Menu", tint = Ink.Muted, onClick = onMenu)
+        Box {
+            GlyphIcon(Glyph.DOTS, "Menu", tint = Ink.Muted, onClick = { menuOpen = true })
+            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                MenuItem(strings.newChat) { menuOpen = false; onNewChat() }
+                MenuItem(strings.importVault) { menuOpen = false; onImport() }
+                MenuItem(strings.exportVault) { menuOpen = false; onExport() }
+                MenuItem(strings.settings) { menuOpen = false; onOpenSettings() }
+            }
+        }
         Spacer(Modifier.width(4.dp))
     }
 }

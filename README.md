@@ -9,7 +9,7 @@ Your notes are <code>.md</code> files you can open with any editor. The model th
 is loaded from a file you choose, runs on the phone's CPU — or its Vulkan GPU — and never sends a note anywhere.</p>
 
 <p align="center">
-  <img alt="Release v1.1.5" src="https://img.shields.io/badge/release-v1.1.5-00D8EB?style=flat-square">
+  <img alt="Release v1.1.6" src="https://img.shields.io/badge/release-v1.1.6-00D8EB?style=flat-square">
   <img alt="Vulkan" src="https://img.shields.io/badge/GPU-Vulkan%20with%20CPU%20fallback-00D8EB?style=flat-square">
   <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3ddc84?style=flat-square">
   <img alt="arm64-v8a" src="https://img.shields.io/badge/ABI-arm64--v8a-00D8EB?style=flat-square">
@@ -40,7 +40,8 @@ A vault of plain Markdown files, plus a local agent that can read them.
 
 * **The vault is a folder.** Notes are `.md` files in the app's private storage, in
   folders you create. `[[WikiLink]]` links notes, `#tag` files them, and a drawer shows
-  the folder tree — pulled out from the left edge, or pushed back with the same swipe.
+  the folder tree — pulled out with a rightward swipe anywhere on the page, or pushed
+  back with the same swipe.
   Renaming a note rewrites the links that point at it. A note you create opens in the
   editor straight away, not on the screen you started from.
 * **The links are the vault.** `[[WikiLink]]` resolves a note by title or file name,
@@ -48,10 +49,12 @@ A vault of plain Markdown files, plus a local agent that can read them.
   A drawer lists the tree in the order you dragged it into.
 * **The agent is local.** `llama.cpp` (v1.1.1 — `qwen35`, `qwen3next`, `qwen2`) runs a
   GGUF model you download or import. The weights go to the phone's Vulkan GPU when it
-  has one and its driver takes them, and to the CPU otherwise — the fallback happens at
-  load time, silently, and the settings screen says which one is in use. Nothing is
-  loaded until you ask the first question, and `AI OFF` frees it again — 0 MB of model
-  memory while you are only reading notes.
+  has one and the switch is on, and to the CPU otherwise — the fallback happens at load
+  time, silently, and the settings screen says which one is in use. Vulkan runs in FP32
+  with the mobile-driver fast paths (FP16, integer dot product, cooperative matrices)
+  off, because on Adreno and Mali those turn a small model's logits into broken tokens.
+  Nothing is loaded until you ask the first question, and `AI OFF` frees it again — 0 MB
+  of model memory while you are only reading notes.
 * **Five tools, no more.** `search_notes`, `read_note`, `create_note`, `append_note`,
   `web_search`. The first four touch only the vault; the fifth sends a search string to
   DuckDuckGo and nothing else. Note text is never put in a web query — the prompt says

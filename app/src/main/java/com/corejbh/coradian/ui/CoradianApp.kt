@@ -93,110 +93,6 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
 
     Box(Modifier.fillMaxSize().background(Ink.Night)) {
         Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
-            CyberBackground(Modifier.fillMaxSize())
-            when (route) {
-                "settings" -> SettingsScreen(
-                    state = state,
-                    onBack = { route = "home" },
-                    onSetLanguage = viewModel::setLanguage,
-                    onToggleAi = viewModel::setAiEnabled,
-                    onToggleGpu = viewModel::setGpuEnabled,
-                    onToggleWeb = viewModel::setWebEnabled,
-                    onOpenShop = { route = "models" },
-                    onUnload = viewModel::unloadModel,
-                    onTranscribe = { voiceLauncher.launch(arrayOf("audio/*")) },
-                    onSetWhisperLanguage = viewModel::setWhisperLanguage
-                )
-
-                "models" -> ModelShopScreen(
-                    state = state,
-                    onBack = { route = "settings" },
-                    onRefresh = viewModel::loadShop,
-                    onDownload = viewModel::downloadModel,
-                    onImport = { modelLauncher.launch(arrayOf("*/*")) },
-                    onDelete = viewModel::deleteModel,
-                    onSelect = { name ->
-                        viewModel.selectModel(name)
-                        viewModel.message(strings.installed + ": " + name)
-                    }
-                )
-
-                "note" -> {
-                    val note = activeNote
-                    if (note == null) {
-                        LaunchedEffect(notePath) {
-                            route = "home"
-                            notePath = null
-                        }
-                    } else {
-                        NoteScreen(
-                            note = note,
-                            state = state,
-                            startEditing = editOnOpen == note.path,
-                            onBack = {
-                                editOnOpen = null
-                                notePath = null
-                                route = "home"
-                            },
-                            onOpenNote = { path ->
-                                notePath = path
-                                route = "note"
-                            },
-                            onSave = { content -> viewModel.saveNote(note.path, content) },
-                            onRename = { renameTarget = note.path to false },
-                            onDelete = { deleteTarget = note.path to false },
-                            onMove = { moveTarget = note.path to false },
-                            onShare = {
-                                viewModel.noteShareFile(note) { file ->
-                                    shareFile(context, file, "text/markdown", strings.share)
-                                }
-                            },
-                            onCreateLinked = { title ->
-                                viewModel.createNote(title, null) { created ->
-                                    if (created != null) {
-                                        editOnOpen = created.path
-                                        notePath = created.path
-                                        route = "note"
-                                    }
-                                }
-                            }
-                        )
-                    }
-                }
-
-                else -> HomeScreen(
-                    state = state,
-                    onOpenDrawer = { drawerOpen = true },
-                    onNewNote = {
-                        promptNewNote = null
-                        promptNewNoteActive = true
-                    },
-                    onOpenSettings = { route = "settings" },
-                    onOpenNote = { note ->
-                        notePath = note.path
-                        route = "note"
-                    },
-                    onSend = viewModel::send,
-                    onAttach = { attachLauncher.launch(arrayOf("*/*")) },
-                    onVoice = { voiceLauncher.launch(arrayOf("audio/*")) },
-                    onStop = viewModel::stopAnswering,
-                    onNewChat = viewModel::newChat,
-                    onImport = {
-                        importLauncher.launch(
-                            arrayOf("application/zip", "text/markdown", "text/plain", "application/octet-stream")
-                        )
-                    },
-                    onExport = {
-                        viewModel.exportVault { file, count ->
-                            if (count == 0) viewModel.message(strings.nothingImported)
-                            else shareFile(context, file, "application/zip", strings.exportVault)
-                        }
-                    },
-                    typeWelcome = !welcomeTyped,
-                    onWelcomeTyped = { welcomeTyped = true }
-                )
-            }
-
             VaultDrawer(
                 open = drawerOpen,
                 state = state,
@@ -238,7 +134,111 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                 },
                 onReorderNotes = viewModel::reorderNotes,
                 onReorderFolders = viewModel::reorderFolders
-            )
+            ) {
+                CyberBackground(Modifier.fillMaxSize())
+                when (route) {
+                    "settings" -> SettingsScreen(
+                        state = state,
+                        onBack = { route = "home" },
+                        onSetLanguage = viewModel::setLanguage,
+                        onToggleAi = viewModel::setAiEnabled,
+                        onToggleGpu = viewModel::setGpuEnabled,
+                        onToggleWeb = viewModel::setWebEnabled,
+                        onOpenShop = { route = "models" },
+                        onUnload = viewModel::unloadModel,
+                        onTranscribe = { voiceLauncher.launch(arrayOf("audio/*")) },
+                        onSetWhisperLanguage = viewModel::setWhisperLanguage
+                    )
+
+                    "models" -> ModelShopScreen(
+                        state = state,
+                        onBack = { route = "settings" },
+                        onRefresh = viewModel::loadShop,
+                        onDownload = viewModel::downloadModel,
+                        onImport = { modelLauncher.launch(arrayOf("*/*")) },
+                        onDelete = viewModel::deleteModel,
+                        onSelect = { name ->
+                            viewModel.selectModel(name)
+                            viewModel.message(strings.installed + ": " + name)
+                        }
+                    )
+
+                    "note" -> {
+                        val note = activeNote
+                        if (note == null) {
+                            LaunchedEffect(notePath) {
+                                route = "home"
+                                notePath = null
+                            }
+                        } else {
+                            NoteScreen(
+                                note = note,
+                                state = state,
+                                startEditing = editOnOpen == note.path,
+                                onBack = {
+                                    editOnOpen = null
+                                    notePath = null
+                                    route = "home"
+                                },
+                                onOpenNote = { path ->
+                                    notePath = path
+                                    route = "note"
+                                },
+                                onSave = { content -> viewModel.saveNote(note.path, content) },
+                                onRename = { renameTarget = note.path to false },
+                                onDelete = { deleteTarget = note.path to false },
+                                onMove = { moveTarget = note.path to false },
+                                onShare = {
+                                    viewModel.noteShareFile(note) { file ->
+                                        shareFile(context, file, "text/markdown", strings.share)
+                                    }
+                                },
+                                onCreateLinked = { title ->
+                                    viewModel.createNote(title, null) { created ->
+                                        if (created != null) {
+                                            editOnOpen = created.path
+                                            notePath = created.path
+                                            route = "note"
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    else -> HomeScreen(
+                        state = state,
+                        onOpenDrawer = { drawerOpen = true },
+                        onNewNote = {
+                            promptNewNote = null
+                            promptNewNoteActive = true
+                        },
+                        onOpenSettings = { route = "settings" },
+                        onOpenNote = { note ->
+                            notePath = note.path
+                            route = "note"
+                        },
+                        onSend = viewModel::send,
+                        onAttach = { attachLauncher.launch(arrayOf("*/*")) },
+                        onVoice = { voiceLauncher.launch(arrayOf("audio/*")) },
+                        onStop = viewModel::stopAnswering,
+                        onNewChat = viewModel::newChat,
+                        onImport = {
+                            importLauncher.launch(
+                                arrayOf("application/zip", "text/markdown", "text/plain", "application/octet-stream")
+                            )
+                        },
+                        onExport = {
+                            viewModel.exportVault { file, count ->
+                                if (count == 0) viewModel.message(strings.nothingImported)
+                                else shareFile(context, file, "application/zip", strings.exportVault)
+                            }
+                        },
+                        typeWelcome = !welcomeTyped,
+                        onWelcomeTyped = { welcomeTyped = true }
+                    )
+                }
+            }
         }
 
         AnimatedVisibility(

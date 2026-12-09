@@ -24,8 +24,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -49,6 +50,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.TextStyle
@@ -64,6 +67,7 @@ import com.corejbh.coradian.ui.theme.LabelStyle
 import com.corejbh.coradian.ui.theme.MetaStyle
 import com.corejbh.coradian.ui.theme.Mono
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -75,6 +79,12 @@ import kotlin.math.roundToInt
  * bare glyphs at the bottom (new note, new folder, graph, settings). Tapping a
  * folder expands it in place; long-pressing any row opens its actions, which is
  * where rename, move and delete live so the tree itself stays uncluttered.
+ *
+ * The drawer is a container, not an overlay: [content] is the page it belongs to,
+ * and the drawer is laid out after it so it draws on top. That is what lets a
+ * rightward swipe anywhere on that page pull the drawer out — the gesture needs
+ * the page as its touch surface, and a 24 dp strip on the very edge (v1.1.5) was
+ * both too small to find and in the way of the top bar's sidebar button.
  */
 @Composable
 fun VaultDrawer(
@@ -94,7 +104,8 @@ fun VaultDrawer(
     onImport: () -> Unit,
     onExport: () -> Unit,
     onReorderNotes: (String, List<String>) -> Unit = { _, _ -> },
-    onReorderFolders: (String, List<String>) -> Unit = { _, _ -> }
+    onReorderFolders: (String, List<String>) -> Unit = { _, _ -> },
+    content: @Composable () -> Unit
 ) {
     val strings = state.strings
     val expanded = remember { mutableStateMapOf<String, Boolean>() }
@@ -137,52 +148,80 @@ fun VaultDrawer(
         }
     }
 
-    fun settle() {
+    fun follow(value: Float) {
+        scope.launch { progress.snapTo(value) }
+    }
+
+    /**
+     * Ends a drag: a pull of a fifth of the width, or a flick, decides the end;
+     * anything shorter falls back to the end the gesture started from.
+     *
+     * The flag is set before the animation, not after it. `open` is the drawer's
+     * state; the animation only shows it. Waiting for the tween to finish to
+     * report the new state meant a second touch that interrupted it could leave
+     * the drawer half open with a flag that disagreed — and a composed scrim over
+     * a closed screen is exactly the layer that ate every touch in v1.1.4.
+     */
+    fun settle(at: Float, fromOpen: Boolean, velocity: Float) {
         swiping = false
-        val shouldOpen = DrawerMotion.opensOnRelease(progress.value)
+        val shouldOpen = DrawerMotion.opensOnRelease(at, fromOpen, velocity, widthPx)
+        if (shouldOpen) onOpen() else onClose()
         scope.launch {
+            progress.snapTo(at)
             progress.animateTo(
                 if (shouldOpen) 0f else 1f,
                 tween(220, easing = FastOutSlowInEasing)
             )
-            if (shouldOpen) onOpen() else onClose()
         }
     }
 
-    // One gesture for both directions: on the edge of a closed screen it pulls
-    // the drawer out, on the drawer itself it pushes it back. The vertical scroll
-    // of the tree is untouched because only horizontal drags are claimed.
-    val swipe = Modifier.pointerInput(widthPx) {
-        // The drag is accumulated here rather than read back from the animatable:
-        // snapTo is launched, so progress.value would still hold the value from
-        // before the last few pointer events.
-        var dragged = progress.value
-        detectHorizontalDragGestures(
-            onDragStart = {
-                dragged = progress.value
-                swiping = true
-            },
-            onHorizontalDrag = { change, amount ->
-                change.consume()
-                dragged = DrawerMotion.afterDrag(dragged, amount, widthPx)
-                val target = dragged
-                scope.launch { progress.snapTo(target) }
-            },
-            onDragEnd = { settle() },
-            onDragCancel = {
-                swiping = false
-                scope.launch {
-                    progress.animateTo(if (open) 0f else 1f, tween(220))
-                }
-            }
-        )
+    /** The gesture was taken away from us: put the drawer back where it started. */
+    fun fallBack(fromOpen: Boolean) {
+        swiping = false
+        scope.launch {
+            progress.animateTo(if (fromOpen) 0f else 1f, tween(220, easing = FastOutSlowInEasing))
+        }
     }
 
+    // Pulling the drawer out: a rightward drag on the page it belongs to, while
+    // it is closed. Pushing it back: a leftward drag on the drawer or its scrim,
+    // while it is open.
+    val pull = Modifier.drawerSwipe(
+        widthPx = widthPx,
+        rightward = true,
+        progressNow = { progress.value },
+        onClaim = { swiping = true },
+        onDrag = ::follow,
+        onRelease = { value, velocity, fromOpen -> settle(value, fromOpen, velocity) },
+        onCancel = ::fallBack
+    )
+    val push = Modifier.drawerSwipe(
+        widthPx = widthPx,
+        rightward = false,
+        progressNow = { progress.value },
+        onClaim = { swiping = true },
+        onDrag = ::follow,
+        onRelease = { value, velocity, fromOpen -> settle(value, fromOpen, velocity) },
+        onCancel = ::fallBack
+    )
     Box(Modifier.fillMaxSize().clipToBounds()) {
+        // The page the drawer belongs to. The pull gesture is attached above it
+        // but claims nothing until a finger has crossed the touch slop to the
+        // right, so a tap still reaches the button under it and a mostly vertical
+        // drag is left to the list: the drawer never eats a scroll.
+        Box(
+            Modifier
+                .fillMaxSize()
+                .then(if (edgeSwipeEnabled && !open) pull else Modifier)
+        ) {
+            content()
+        }
+
         // Scrim: drawn while any part of the drawer is on screen, and only
         // clickable once the drawer is open, so a tap on a closed screen is not
         // swallowed by an invisible layer. When it is closed there is no layer
-        // here to swallow anything in the first place.
+        // here to swallow anything in the first place. While it is open, a
+        // leftward drag anywhere on it pushes the drawer back.
         if (composed) {
             Box(
                 Modifier
@@ -191,27 +230,17 @@ fun VaultDrawer(
                     .background(Ink.Night.copy(alpha = 0.55f))
                     .then(
                         if (open) {
-                            Modifier.clickable(
-                                interactionSource = scrimInteraction,
-                                indication = null,
-                                onClick = onClose
-                            )
+                            Modifier
+                                .clickable(
+                                    interactionSource = scrimInteraction,
+                                    indication = null,
+                                    onClick = onClose
+                                )
+                                .then(push)
                         } else {
                             Modifier
                         }
                     )
-            )
-        }
-
-        // The pull edge, only while the drawer is closed and only on the screen
-        // that owns the drawer.
-        if (edgeSwipeEnabled && !open) {
-            Box(
-                Modifier
-                    .align(Alignment.CenterStart)
-                    .fillMaxHeight()
-                    .width(24.dp)
-                    .then(swipe)
             )
         }
 
@@ -223,7 +252,7 @@ fun VaultDrawer(
                     .graphicsLayer { translationX = -widthPx * progress.value }
                     .background(Ink.PanelRaised)
                     .windowInsetsPadding(WindowInsets.safeDrawing)
-                    .then(if (open) swipe else Modifier)
+                    .then(if (open) push else Modifier)
             ) {
                 Row(
                     Modifier
@@ -576,4 +605,67 @@ private fun MenuAction(label: String, onClick: () -> Unit) {
         text = { Text(label, style = TextStyle(fontFamily = Mono, fontSize = 12.sp), color = Ink.Muted) },
         onClick = onClick
     )
+}
+
+/**
+ * A horizontal drag that moves the drawer, on whatever it is attached to.
+ *
+ * The gesture is deliberately slow to claim and quick to give up:
+ *
+ * - Nothing is consumed until the finger has crossed the touch slop in
+ *   [rightward]'s direction, so a tap still reaches the button under it and the
+ *   drag that opens the drawer never eats a click.
+ * - A drag that is mostly vertical, or that starts in the other direction, is
+ *   abandoned unconsumed, which leaves the vertical scroll of a list and the
+ *   cursor drag of a text field exactly as they were.
+ * - A change another gesture already consumed (the tree's own scroll) ends the
+ *   drag instead of fighting it.
+ * - Once claimed, the movement is consumed and reported as a progress between
+ *   [DrawerMotion.OPEN] and [DrawerMotion.CLOSED]; the release carries the
+ *   flick's velocity so a quick push is enough to flip the drawer.
+ */
+private fun Modifier.drawerSwipe(
+    widthPx: Float,
+    rightward: Boolean,
+    progressNow: () -> Float,
+    onClaim: () -> Unit,
+    onDrag: (Float) -> Unit,
+    onRelease: (progress: Float, velocity: Float, fromOpen: Boolean) -> Unit,
+    onCancel: (fromOpen: Boolean) -> Unit
+): Modifier = pointerInput(widthPx, rightward) {
+    val slop = viewConfiguration.touchSlop
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false)
+        val tracker = VelocityTracker().apply { addPosition(down.uptimeMillis, down.position) }
+        var claimed = false
+        var startOpen = false
+        var dragged = 0f
+        while (true) {
+            val event = awaitPointerEvent()
+            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+            tracker.addPosition(change.uptimeMillis, change.position)
+            if (!claimed) {
+                if (!change.pressed) break
+                if (change.isConsumed) break
+                val dx = change.position.x - down.position.x
+                val dy = change.position.y - down.position.y
+                if (abs(dx) < slop) continue
+                val along = if (rightward) dx else -dx
+                if (along <= 0f || along < abs(dy)) break
+                claimed = true
+                dragged = progressNow()
+                startOpen = dragged < 0.5f
+                onClaim()
+            }
+            change.consume()
+            dragged = DrawerMotion.afterDrag(dragged, change.positionChange().x, widthPx)
+            if (change.pressed) {
+                onDrag(dragged)
+            } else {
+                onRelease(dragged, tracker.calculateVelocity().x, startOpen)
+                return@awaitEachGesture
+            }
+        }
+        if (claimed) onCancel(startOpen)
+    }
 }
