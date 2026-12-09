@@ -109,9 +109,19 @@ fun VaultDrawer(
     val scope = rememberCoroutineScope()
     val drawerWidth = 292.dp
     val widthPx = with(LocalDensity.current) { drawerWidth.toPx() }
-    val progress = remember { Animatable(if (open) 0f else 1f) }
+    val progress = remember { Animatable(DrawerMotion.progressFor(open)) }
     var swiping by remember { mutableStateOf(false) }
     val scrimInteraction = remember { MutableInteractionSource() }
+
+    // While the drawer is closed nothing of it is composed at all. v1.1.4 kept a
+    // scrim over the whole screen and only flipped its `clickable` off: a
+    // disabled Compose clickable still consumes pointer events instead of
+    // letting them through, so a transparent layer sat over the home screen and
+    // every tap and every scroll died on it. The drawer is put together only
+    // when part of it can be seen, and its scrim is clickable only when the
+    // drawer is actually open.
+    val onScreen = DrawerMotion.onScreen(progress.value)
+    val composed = open || swiping || onScreen
 
     LaunchedEffect(open) {
         if (!swiping) {
@@ -129,7 +139,7 @@ fun VaultDrawer(
 
     fun settle() {
         swiping = false
-        val shouldOpen = progress.value < 0.5f
+        val shouldOpen = DrawerMotion.opensOnRelease(progress.value)
         scope.launch {
             progress.animateTo(
                 if (shouldOpen) 0f else 1f,
@@ -143,13 +153,20 @@ fun VaultDrawer(
     // the drawer out, on the drawer itself it pushes it back. The vertical scroll
     // of the tree is untouched because only horizontal drags are claimed.
     val swipe = Modifier.pointerInput(widthPx) {
+        // The drag is accumulated here rather than read back from the animatable:
+        // snapTo is launched, so progress.value would still hold the value from
+        // before the last few pointer events.
+        var dragged = progress.value
         detectHorizontalDragGestures(
-            onDragStart = { swiping = true },
+            onDragStart = {
+                dragged = progress.value
+                swiping = true
+            },
             onHorizontalDrag = { change, amount ->
                 change.consume()
-                scope.launch {
-                    progress.snapTo((progress.value + amount / widthPx).coerceIn(0f, 1f))
-                }
+                dragged = DrawerMotion.afterDrag(dragged, amount, widthPx)
+                val target = dragged
+                scope.launch { progress.snapTo(target) }
             },
             onDragEnd = { settle() },
             onDragCancel = {
@@ -164,19 +181,27 @@ fun VaultDrawer(
     Box(Modifier.fillMaxSize().clipToBounds()) {
         // Scrim: drawn while any part of the drawer is on screen, and only
         // clickable once the drawer is open, so a tap on a closed screen is not
-        // swallowed by an invisible layer.
-        Box(
-            Modifier
-                .fillMaxSize()
-                .graphicsLayer { alpha = 1f - progress.value }
-                .background(Ink.Night.copy(alpha = 0.55f))
-                .clickable(
-                    enabled = open,
-                    interactionSource = scrimInteraction,
-                    indication = null,
-                    onClick = onClose
-                )
-        )
+        // swallowed by an invisible layer. When it is closed there is no layer
+        // here to swallow anything in the first place.
+        if (composed) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = 1f - progress.value }
+                    .background(Ink.Night.copy(alpha = 0.55f))
+                    .then(
+                        if (open) {
+                            Modifier.clickable(
+                                interactionSource = scrimInteraction,
+                                indication = null,
+                                onClick = onClose
+                            )
+                        } else {
+                            Modifier
+                        }
+                    )
+            )
+        }
 
         // The pull edge, only while the drawer is closed and only on the screen
         // that owns the drawer.
@@ -190,14 +215,15 @@ fun VaultDrawer(
             )
         }
 
-        Column(
-            Modifier
-                .width(drawerWidth)
-                .fillMaxHeight()
-                .graphicsLayer { translationX = -widthPx * progress.value }
-                .background(Ink.PanelRaised)
-                .windowInsetsPadding(WindowInsets.safeDrawing)
-                .then(if (open) swipe else Modifier)
+        if (composed) {
+            Column(
+                Modifier
+                    .width(drawerWidth)
+                    .fillMaxHeight()
+                    .graphicsLayer { translationX = -widthPx * progress.value }
+                    .background(Ink.PanelRaised)
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .then(if (open) swipe else Modifier)
             ) {
                 Row(
                     Modifier
@@ -407,6 +433,7 @@ fun VaultDrawer(
             }
         }
     }
+}
 
 @Composable
 private fun StatePill(label: String, active: Boolean, onClick: () -> Unit) {
