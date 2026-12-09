@@ -334,6 +334,18 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeBackendInit(JNIEnv *, jobject) {
  * name: a build without the Vulkan backend registers none, and a phone whose
  * driver exposes no Vulkan device registers no GPU either. Both cases are the
  * same to the app — it loads on the CPU and says so.
+ *
+ * A phone's GPU is an integrated one. ggml-vulkan reports `Adreno`/`Mali`/
+ * `Xclipse` as GGML_BACKEND_DEVICE_TYPE_IGPU (ggml-vulkan.cpp,
+ * ggml_backend_vk_device_get_type), and only a discrete card as TYPE_GPU, so
+ * checking TYPE_GPU alone found nothing on the hardware this app ships to and
+ * the settings screen said "No Vulkan GPU" on a phone that has one. Both types
+ * are a GPU here.
+ *
+ * The name shown is the Vulkan device description — `Adreno (TM) 730`, the
+ * model the phone's driver reports — because "Vulkan0" tells the user nothing;
+ * the backend's own device name is the fallback when a driver offers no
+ * description.
  */
 JNIEXPORT jstring JNICALL
 Java_com_corejbh_coradian_ai_LlamaBridge_nativeGpuDevice(JNIEnv * env, jobject) {
@@ -344,7 +356,10 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGpuDevice(JNIEnv * env, jobject) 
     for (size_t i = 0; i < count; ++i) {
         ggml_backend_dev_t device = ggml_backend_dev_get(i);
         if (device == nullptr) continue;
-        if (ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU) continue;
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(device);
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) continue;
+        const char * description = ggml_backend_dev_description(device);
+        if (description != nullptr && description[0] != '\0') return to_jstring(env, description);
         const char * name = ggml_backend_dev_name(device);
         if (name != nullptr && name[0] != '\0') return to_jstring(env, name);
     }

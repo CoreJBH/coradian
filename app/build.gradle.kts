@@ -91,8 +91,8 @@ android {
         applicationId = "com.corejbh.coradian"
         minSdk = 26
         targetSdk = 36
-        versionCode = 8
-        versionName = "1.1.6"
+        versionCode = 9
+        versionName = "1.1.7"
 
         // llama.cpp and whisper.cpp are built from the sources in
         // app/src/main/cpp for arm64 only. Both engines are C++ compiled into
