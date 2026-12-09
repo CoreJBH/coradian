@@ -228,32 +228,41 @@ private fun HomeTopBar(
  */
 @Composable
 private fun FastToggle(label: String, description: String, on: Boolean, onToggle: () -> Unit) {
-    Row(
+    // The capsule is 26 dp tall so it reads as a label rather than a button, but
+    // the thing a thumb taps is the full height of the bar — v1.1.5 learned that
+    // a 24 dp mark is half the target a thumb can find.
+    Box(
         Modifier
-            .height(26.dp)
-            .background(
-                if (on) Ink.Cyan.copy(alpha = 0.12f) else Color.Transparent,
-                RoundedCornerShape(13.dp)
-            )
-            .border(1.dp, if (on) Ink.BorderBright else Ink.Border, RoundedCornerShape(13.dp))
+            .height(48.dp)
             .clickable(onClickLabel = description, onClick = onToggle)
-            .padding(horizontal = 8.dp)
             .semantics { contentDescription = description },
-        verticalAlignment = Alignment.CenterVertically
+        contentAlignment = Alignment.Center
     ) {
-        GlyphIcon(
-            Glyph.BOLT,
-            null,
-            tint = if (on) Ink.Cyan else Ink.Dim,
-            strokeWidth = 1.6f,
-            iconSize = 11.dp
-        )
-        Spacer(Modifier.width(5.dp))
-        Text(
-            label,
-            style = MetaStyle.copy(fontSize = 9.sp, letterSpacing = 0.8.sp),
-            color = if (on) Ink.Cyan else Ink.Dim
-        )
+        Row(
+            Modifier
+                .height(26.dp)
+                .background(
+                    if (on) Ink.Cyan.copy(alpha = 0.12f) else Color.Transparent,
+                    RoundedCornerShape(13.dp)
+                )
+                .border(1.dp, if (on) Ink.BorderBright else Ink.Border, RoundedCornerShape(13.dp))
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            GlyphIcon(
+                Glyph.BOLT,
+                null,
+                tint = if (on) Ink.Cyan else Ink.Dim,
+                strokeWidth = 1.6f,
+                iconSize = 11.dp
+            )
+            Spacer(Modifier.width(5.dp))
+            Text(
+                label,
+                style = MetaStyle.copy(fontSize = 9.sp, letterSpacing = 0.8.sp),
+                color = if (on) Ink.Cyan else Ink.Dim
+            )
+        }
     }
 }
 

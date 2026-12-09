@@ -16,7 +16,9 @@ it is not inferred from the phone, the battery or the model.
   `Fast`, and a hairline border. Off it is the dimmest thing in the bar (`Ink.Dim`); on,
   it fills with 12% cyan and its border and text go `Ink.Cyan`. It is not a full-width
   pill and not a settings switch — it is a mode of the next answer, one tap away from the
-  question it shortens.
+  question it shortens. The capsule is only 26 dp tall so it reads as a label, but the
+  area a thumb taps is the bar's full 48 dp: v1.1.5 already learned that a small mark
+  alone is half a target.
 - The bolt is a new drawn glyph (`Glyph.BOLT`), a six-point zigzag on the same 24-unit
   grid as the rest, so the APK gains no icon font or vector asset. `GlyphIcon` gained an
   `iconSize` parameter so the same glyph can sit at 11 dp inside the capsule.
@@ -86,8 +88,8 @@ lifecycle (`AI OFF` still frees the model), and `CPU_THREADS_MAX = 4` as the def
 - `:app:assembleDebug` — builds `libcoradian_llama.so`, `libcoradian_whisper.so` and the
   new `nativeSetThreads` symbol; the packaged `lib/arm64-v8a/libcoradian_llama.so` carries
   `Java_com_corejbh_coradian_ai_LlamaBridge_nativeSetThreads`.
-- Debug APK: `coradian-v1.1.10-debug.apk` — **22,649,694 bytes**, SHA-256
-  `22a4a67f4df8694d355a42a4fbc803186591a77cb9ee8f077794181aed8058fa`,
+- Debug APK: `coradian-v1.1.10-debug.apk` — **23,023,461 bytes**, SHA-256
+  `a08d7fdfc1ecf66796178f5aec55a000304521349f3e6ff2a54c0df1730a6521`,
   `aapt2 dump badging`: `versionCode='12' versionName='1.1.10'`.
 
 ## Honest limits
