@@ -24,6 +24,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -62,6 +63,16 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
     var moveTarget by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
     val strings = state.strings
+
+    // v1.1.12: an opened app must not open with a keyboard. The window says
+    // stateAlwaysHidden (AndroidManifest.xml), and these two drops cover a
+    // system that had already decided to show the IME before the flag was
+    // read: one on the first frame, one as the splash hands over, which is the
+    // first moment the home screen is the thing on screen. Both are no-ops when
+    // no IME is up, and neither touches focus — tapping the input pill still
+    // opens the keyboard through the field's own show request.
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(Unit) { keyboard?.hide() }
 
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.importFrom(uri)
@@ -246,7 +257,7 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
             enter = EnterTransition.None,
             exit = fadeOut(animationSpec = tween(260))
         ) {
-            SplashScreen(onFinished = { splashVisible = false })
+            SplashScreen(onFinished = { splashVisible = false; keyboard?.hide() })
         }
 
         state.message?.let { message ->

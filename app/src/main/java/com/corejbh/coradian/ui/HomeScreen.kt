@@ -36,8 +36,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.contentDescription
@@ -88,7 +86,6 @@ fun HomeScreen(
 ) {
     val strings = state.strings
     var input by remember { mutableStateOf("") }
-    val focus = remember { FocusRequester() }
 
     Column(modifier.fillMaxSize().imePadding()) {
         HomeTopBar(
@@ -129,8 +126,7 @@ fun HomeScreen(
                 },
                 onAttach = onAttach,
                 onVoice = onVoice,
-                onStop = onStop,
-                focusRequester = focus
+                onStop = onStop
             )
         } else {
             Spacer(Modifier.height(20.dp))
@@ -510,8 +506,7 @@ private fun InputPill(
     onSend: () -> Unit,
     onAttach: () -> Unit,
     onVoice: () -> Unit,
-    onStop: () -> Unit,
-    focusRequester: FocusRequester
+    onStop: () -> Unit
 ) {
     val strings = state.strings
     Row(
@@ -527,7 +522,7 @@ private fun InputPill(
         BasicTextField(
             value = value,
             onValueChange = onValueChange,
-            modifier = Modifier.weight(1f).focusRequester(focusRequester),
+            modifier = Modifier.weight(1f),
             singleLine = false,
             maxLines = 4,
             textStyle = TextStyle(fontSize = 14.sp, color = Ink.Cyan),

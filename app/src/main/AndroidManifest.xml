@@ -24,13 +24,29 @@
         android:supportsRtl="false"
         android:theme="@style/Theme.Coradian">
 
+        <!--
+            v1.1.12: stateAlwaysHidden, next to adjustResize.
+
+            adjustResize alone leaves the soft-input state UNSPECIFIED, and in
+            that state the window comes to the front carrying whatever the IME
+            was doing last — including the IME a previous visit left up behind
+            the focused input pill. That is the state the keyboard was reported
+            rising in, before the splash had finished (seen on the user's
+            phone; no device here reproduces it). stateAlwaysHidden tells the
+            window to keep the IME down when it is brought to the front. A tap
+            on a field still raises it: that show request comes from the field,
+            not from the window.
+
+            CoradianApp drops the IME once on its first frame as well, for a
+            system that has already decided to show it before the flag is read.
+        -->
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|keyboardHidden|uiMode|density|fontScale"
             android:exported="true"
             android:launchMode="singleTop"
-            android:theme="@style/Theme.Coradian"
-            android:windowSoftInputMode="adjustResize">
+            android:windowSoftInputMode="stateAlwaysHidden|adjustResize"
+            android:theme="@style/Theme.Coradian">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
