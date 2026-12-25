@@ -30,15 +30,21 @@ object LlamaBridge {
      * Loads a model.
      *
      * The engine runs on the CPU, always: v1.1.9 removed the GPU backend, so
-     * there is no layer count to pass and nothing to offload. [threads] is the
-     * only performance choice the caller makes.
+     * there is no layer count to pass and nothing to offload.
+     *
+     * @param threads how many threads read the prompt and how many write the answer
+     * @param cores the cores they may run on, as a bit mask; 0 for any
+     * @param repack lay the weights out for the matrix instructions, which takes a copy
+     *   of them in memory (see [CpuProfile.mayRepack])
      */
     fun load(
         path: String,
         contextSize: Int,
-        threads: Int,
+        threads: CpuProfile.ThreadPlan,
+        cores: Long,
+        repack: Boolean,
         batch: Int = 512
-    ): Long = nativeLoad(path, contextSize, threads, batch)
+    ): Long = nativeLoad(path, contextSize, threads.read, threads.write, cores, batch, repack)
 
     fun backendInit() {
         if (available()) nativeBackendInit()
@@ -49,16 +55,26 @@ object LlamaBridge {
     }
 
     /**
-     * Changes how many CPU threads the context uses.
-     *
-     * `Fast` mode takes one core's worth more than the default ceiling. The
-     * count is fixed when a context starts, and reloading a gigabyte of weights
-     * to change a number would cost more than the threads save, so the loaded
-     * context is moved instead. A turn that is generating owns the context, and
-     * the engine leaves the count alone until that turn ends.
+     * Asks for other thread counts. A turn that is running takes them up before its next
+     * token, so a phone that is getting hot is relieved in the middle of an answer.
+     * Never more than the model was loaded with.
      */
-    fun setThreads(handle: Long, threads: Int) {
-        if (handle != 0L && threads > 0) nativeSetThreads(handle, threads)
+    fun setThreads(handle: Long, threads: CpuProfile.ThreadPlan) {
+        if (handle != 0L) nativeSetThreads(handle, threads.read, threads.write)
+    }
+
+    /** What the last [generate] cost, or null when there was none. */
+    fun lastCost(handle: Long): AnswerCost? {
+        if (handle == 0L) return null
+        val values = nativeStats(handle)
+        if (values.size < 5 || values[0] <= 0L) return null
+        return AnswerCost(
+            promptTokens = values[0],
+            keptTokens = values[1],
+            readMicros = values[2],
+            writtenTokens = values[3],
+            writeMicros = values[4]
+        )
     }
 
     fun formatChat(handle: Long, messages: List<Pair<String, String>>, addAssistant: Boolean): String =
@@ -69,14 +85,22 @@ object LlamaBridge {
             addAssistant
         )
 
+    /**
+     * Writes an answer to [prompt].
+     *
+     * The engine keeps what it has read. A prompt that begins like the last one is read
+     * only from where it differs, and [settledMessages], the number of messages at the
+     * front that will stand there unchanged next time, tells it where that will be.
+     */
     fun generate(
         handle: Long,
         prompt: String,
+        settledMessages: Int,
         maxTokens: Int,
         temperature: Float,
         topP: Float,
         sink: TokenSink
-    ): String = nativeGenerate(handle, prompt, maxTokens, temperature, topP, sink)
+    ): String = nativeGenerate(handle, prompt, settledMessages, maxTokens, temperature, topP, sink)
 
     fun cancel(handle: Long) {
         if (handle != 0L) nativeCancel(handle)
@@ -107,14 +131,18 @@ object LlamaBridge {
     private external fun nativeLoad(
         path: String,
         contextSize: Int,
-        threads: Int,
-        batch: Int
+        readThreads: Int,
+        writeThreads: Int,
+        cores: Long,
+        batch: Int,
+        repack: Boolean
     ): Long
     private external fun nativeBackendInit()
     private external fun nativeLastError(): String
     private external fun nativeInspectModel(path: String): String
     private external fun nativeFree(handle: Long)
-    private external fun nativeSetThreads(handle: Long, threads: Int)
+    private external fun nativeSetThreads(handle: Long, readThreads: Int, writeThreads: Int)
+    private external fun nativeStats(handle: Long): LongArray
     private external fun nativeCancel(handle: Long)
     private external fun nativeContextSize(handle: Long): Int
     private external fun nativeCountTokens(handle: Long, text: String): Int
@@ -127,6 +155,7 @@ object LlamaBridge {
     private external fun nativeGenerate(
         handle: Long,
         prompt: String,
+        settledMessages: Int,
         maxTokens: Int,
         temperature: Float,
         topP: Float,
@@ -134,15 +163,49 @@ object LlamaBridge {
     ): String
 }
 
+/** What one generation cost: tokens and time, for reading and for writing. */
+data class AnswerCost(
+    val promptTokens: Long,
+    /** Prompt tokens that did not have to be read again. */
+    val keptTokens: Long,
+    val readMicros: Long,
+    val writtenTokens: Long,
+    val writeMicros: Long
+) {
+    val readTokens: Long get() = (promptTokens - keptTokens).coerceAtLeast(0L)
+    val readSeconds: Double get() = readMicros / 1_000_000.0
+    val writtenPerSecond: Double
+        get() = if (writeMicros <= 0L) 0.0 else writtenTokens * 1_000_000.0 / writeMicros
+
+    /** Two rounds of the same answer, as one. */
+    operator fun plus(other: AnswerCost) = AnswerCost(
+        promptTokens + other.promptTokens,
+        keptTokens + other.keptTokens,
+        readMicros + other.readMicros,
+        writtenTokens + other.writtenTokens,
+        writeMicros + other.writeMicros
+    )
+}
+
 /**
- * Loads the two native libraries once, and remembers whether each one is there.
+ * Loads the native libraries once, and remembers whether each one is there.
  *
  * A device whose ABI is not arm64-v8a, or a build where the native step was
  * skipped, gets `false` instead of a crash: the app then says the on-device
  * engine is unavailable rather than failing at the first question.
  */
 object NativeLoader {
-    val llama: Boolean by lazy { load("coradian_llama") }
+    /**
+     * The engine build that is loaded, or null when none could be.
+     *
+     * The best build this processor can run is tried first. Exactly one is loaded: they
+     * export the same names.
+     */
+    val engine: CpuProfile.Engine? by lazy {
+        CpuProfile.engines.firstOrNull { load(it.library) }
+    }
+
+    val llama: Boolean get() = engine != null
     val whisper: Boolean by lazy { load("coradian_whisper") }
 
     /**
@@ -159,7 +222,7 @@ object NativeLoader {
         }
     }
 
-    const val COARDIAN_ABI = 6
+    const val COARDIAN_ABI = 7
 
     private fun load(name: String): Boolean = try {
         System.loadLibrary(name)

@@ -9,6 +9,8 @@ import androidx.lifecycle.viewModelScope
 import com.corejbh.coradian.ai.AiEngine
 import com.corejbh.coradian.ai.AiEvent
 import com.corejbh.coradian.ai.AiMessage
+import com.corejbh.coradian.ai.AnswerCost
+import com.corejbh.coradian.ai.CpuProfile
 import com.corejbh.coradian.ai.HuggingFaceClient
 import com.corejbh.coradian.ai.LlamaBridge
 import com.corejbh.coradian.ai.ModelCandidate
@@ -48,6 +50,8 @@ data class ChatEntry(
     val tool: String? = null,
     val notePath: String? = null,
     val elapsedMillis: Long? = null,
+    /** What the answer cost the engine, for the line under it. */
+    val cost: AnswerCost? = null,
     val failed: Boolean = false
 )
 
@@ -319,9 +323,8 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * Turns the chat's `Fast` mode on or off.
      *
-     * The choice is kept, and applied to the model that is already loaded:
-     * setting the thread count waits for a running turn to notice, so it must
-     * not run on the main thread.
+     * The choice is kept and counts from the next question. It shortens the answer and
+     * leaves the web out; it no longer takes more cores, which only made the phone hot.
      */
     fun setFastMode(enabled: Boolean) {
         settings.fastMode = enabled
@@ -331,7 +334,6 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
                 message = if (enabled) it.strings.fastOn else it.strings.fastOff
             )
         }
-        viewModelScope.launch(Dispatchers.IO) { engine.applyFastMode(enabled) }
     }
 
     fun message(text: String?) {
@@ -474,7 +476,8 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
                         text = it.text.trim().ifEmpty { event.text.trim() }.ifEmpty { emptyAnswer },
                         streaming = false,
                         thinking = false,
-                        elapsedMillis = event.elapsedMillis
+                        elapsedMillis = event.elapsedMillis,
+                        cost = event.cost
                     )
                 }
                 _state.update {
@@ -705,7 +708,13 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
     private fun summarise(transcript: String): String? {
         if (!_state.value.aiEnabled || !LlamaBridge.available()) return null
         val file = models.file(settings.llamaModel) ?: models.firstModel() ?: return null
-        val handle = LlamaBridge.load(file.absolutePath, 2048, 4, 512)
+        val handle = LlamaBridge.load(
+            path = file.absolutePath,
+            contextSize = 2048,
+            threads = CpuProfile.threadsNow(CpuProfile.THERMAL_NONE),
+            cores = CpuProfile.mask(CpuProfile.fastCores),
+            repack = CpuProfile.mayRepack(availableMemory(getApplication()), file.length())
+        )
         if (handle == 0L) return null
         return try {
             val prompt = LlamaBridge.formatChat(
@@ -716,7 +725,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
                 ),
                 addAssistant = true
             )
-            val out = LlamaBridge.generate(handle, prompt, 220, 0.3f, 0.9f, object : LlamaBridge.TokenSink {
+            val out = LlamaBridge.generate(handle, prompt, 0, 220, 0.3f, 0.9f, object : LlamaBridge.TokenSink {
                 override fun onToken(piece: String): Boolean = true
             })
             out.takeUnless { it.startsWith("\u0001") }?.trim()?.ifBlank { null }

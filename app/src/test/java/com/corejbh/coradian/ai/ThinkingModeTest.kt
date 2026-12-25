@@ -68,6 +68,17 @@ class ThinkingModeTest {
     }
 
     @Test
+    fun `the next round continues the text the engine already holds`() {
+        // Not a detail: one different character and the phone reads the whole prompt again.
+        val written = "<tool>{\"name\":\"read_note\",\"args\":{}}</tool>"
+        val held = ThinkingMode.prepare(assistantHeader, reasoningModel = true) + written
+        val next = "<|im_start|>assistant\n" + ThinkingMode.asWritten(written, reasoningModel = true) + "<|im_end|>\n"
+        assertTrue(next.startsWith("<|im_start|>assistant\n"))
+        assertTrue(held.endsWith(next.removeSuffix("<|im_end|>\n")))
+        assertEquals(written, ThinkingMode.asWritten(written, reasoningModel = false))
+    }
+
+    @Test
     fun `the closed block is invisible if the model echoes it`() {
         assertEquals("", ThinkFilter.strip(ThinkingMode.CLOSED_BLOCK).trim())
         assertEquals("답변입니다.", ThinkFilter.strip(ThinkingMode.CLOSED_BLOCK + "답변입니다.").trim())

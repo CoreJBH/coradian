@@ -1,9 +1,10 @@
 // JNI bridge to llama.cpp for Coradian's on-device agent.
 //
 // The Kotlin side owns all policy — which model is loaded, what the prompt
-// looks like, which tools exist, when to unload. This file does exactly five
+// looks like, which tools exist, when to unload. This file does exactly six
 // things: read a GGUF header, load a GGUF, apply the model's own chat template,
-// run a token loop that streams pieces back to Kotlin, and free everything. No
+// keep the part of a prompt that comes back, run a token loop that streams pieces
+// back to Kotlin, and free everything. No
 // prompt text and no generated text is ever written to a file or a log here.
 //
 // v1.1.1 replaced llama.cpp b6300, which could not read the Qwen3.5 family: its
@@ -24,6 +25,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -31,9 +33,12 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <sched.h>
 #include <unistd.h>
 
+#include "ggml-cpu.h"
 #include "llama.h"
+#include "prefix_cache.h"
 #include "utf8.h"
 
 namespace {
@@ -271,14 +276,155 @@ Header read_header(const std::string & path) {
 
 // ------------------------------------------------------------------- session
 
+/** The running state of the model after `tokens` tokens of the prompt. */
+struct Checkpoint {
+    enum class Kind { RULES, HISTORY, PROMPT };
+    Kind kind = Kind::RULES;
+    size_t tokens = 0;
+    std::vector<uint8_t> state;
+};
+
 struct Session {
     llama_model * model = nullptr;
     llama_context * ctx = nullptr;
     const llama_vocab * vocab = nullptr;
+    ggml_threadpool * threads = nullptr;
     std::atomic<bool> cancel{false};
     std::atomic<bool> busy{false};
     int32_t n_ctx = 0;
+
+    // Asked for by the app at any time, applied by the turn between two decodes.
+    std::atomic<int32_t> want_write{4};
+    std::atomic<int32_t> want_read{4};
+    int32_t max_threads = 4;
+    uint64_t cores = 0;
+
+    // What the context holds. Touched only by the turn that owns the context.
+    std::vector<llama_token> read;
+    bool intact = true;
+    bool can_trim = false;
+    std::vector<Checkpoint> checkpoints;
+
+    // The last generation, for the line under an answer.
+    std::atomic<int64_t> prompt_tokens{0};
+    std::atomic<int64_t> kept_tokens{0};
+    std::atomic<int64_t> read_micros{0};
+    std::atomic<int64_t> written_tokens{0};
+    std::atomic<int64_t> write_micros{0};
 };
+
+/**
+ * Keeps the calling thread off the slow cores while it lives, then puts it back.
+ *
+ * The thread that asks for a decode does a share of the work itself, and it belongs to
+ * Kotlin's pool: other jobs run on it afterwards, so what is changed here is undone.
+ * With `cores` 0 it only does the undoing, for a call that may change the affinity.
+ */
+class OnFastCores {
+public:
+    explicit OnFastCores(uint64_t cores) {
+        saved_ = sched_getaffinity(0, sizeof(before_), &before_) == 0;
+        if (!saved_ || cores == 0) return;
+        cpu_set_t wanted;
+        CPU_ZERO(&wanted);
+        for (int core = 0; core < 64; ++core) {
+            if ((cores >> core) & 1u) CPU_SET(core, &wanted);
+        }
+        // Refused is fine: the system then places the thread itself, as it always did.
+        sched_setaffinity(0, sizeof(wanted), &wanted);
+    }
+    ~OnFastCores() {
+        if (saved_) sched_setaffinity(0, sizeof(before_), &before_);
+    }
+    OnFastCores(const OnFastCores &) = delete;
+    OnFastCores & operator=(const OnFastCores &) = delete;
+
+private:
+    cpu_set_t before_{};
+    bool saved_ = false;
+};
+
+int64_t now_micros() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+/** Moves the context to the thread counts asked for last. Cheap: two integers. */
+void apply_threads(Session * session) {
+    const int32_t most = session->max_threads;
+    llama_set_n_threads(session->ctx,
+                        std::clamp(session->want_write.load(), 1, most),
+                        std::clamp(session->want_read.load(), 1, most));
+}
+
+void forget(Session * session) {
+    llama_memory_clear(llama_get_memory(session->ctx), true);
+    session->read.clear();
+    session->intact = true;
+}
+
+/**
+ * Saves the running state after the tokens read so far.
+ *
+ * One of each kind is kept: after the rules, before the newest question, and at the
+ * end of the prompt. For Qwen3.5-2B each is about 20 MB.
+ */
+void save_checkpoint(Session * session, Checkpoint::Kind kind) {
+    if (session->can_trim) return;
+    auto & all = session->checkpoints;
+    all.erase(std::remove_if(all.begin(), all.end(), [&](const Checkpoint & c) {
+        return c.kind == kind;
+    }), all.end());
+    const size_t size = llama_state_seq_get_size_ext(session->ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    if (size == 0) return;
+    Checkpoint point;
+    point.kind = kind;
+    point.tokens = session->read.size();
+    point.state.resize(size);
+    if (llama_state_seq_get_data_ext(session->ctx, point.state.data(), size, 0,
+                                     LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != size) return;
+    all.push_back(std::move(point));
+}
+
+/** Brings the context to the longest part of `next` it can keep; returns its length. */
+size_t rewind_to_shared(Session * session, const std::vector<llama_token> & next) {
+    std::vector<size_t> points;
+    for (const auto & point : session->checkpoints) points.push_back(point.tokens);
+    const auto plan = coradian::prefix::plan(session->read, session->intact, next,
+                                             session->can_trim, points);
+    using Way = coradian::prefix::Plan::Way;
+    const llama_memory_t memory = llama_get_memory(session->ctx);
+    const auto position = static_cast<llama_pos>(plan.keep);
+    bool ready = false;
+    if (plan.way == Way::CONTINUE) {
+        ready = true;
+    } else if (plan.way == Way::TRIM) {
+        ready = llama_memory_seq_rm(memory, 0, position, -1);
+    } else if (plan.way == Way::RESTORE) {
+        for (const auto & point : session->checkpoints) {
+            if (point.tokens != plan.keep) continue;
+            ready = llama_state_seq_set_data_ext(session->ctx, point.state.data(), point.state.size(), 0,
+                                                 LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == point.state.size() &&
+                    llama_memory_seq_rm(memory, 0, position, -1);
+            break;
+        }
+    }
+    // Believe the engine, not the plan: a wrong position would be a silent wrong answer.
+    if (ready && llama_memory_seq_pos_max(memory, 0) != position - 1) ready = false;
+    if (!ready) {
+        forget(session);
+        session->checkpoints.clear();
+        return 0;
+    }
+    session->read.resize(plan.keep);
+    session->intact = true;
+    // A point past the shared part belongs to a conversation that is gone.
+    auto & all = session->checkpoints;
+    all.erase(std::remove_if(all.begin(), all.end(), [&](const Checkpoint & c) {
+        return c.tokens > plan.keep;
+    }), all.end());
+    return plan.keep;
+}
 
 /**
  * Asked by the engine between the steps of a decode, so a cancel also stops a
@@ -364,7 +510,8 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeInspectModel(JNIEnv * env, jobjec
 
 JNIEXPORT jlong JNICALL
 Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstring path,
-                                                    jint n_ctx, jint n_threads, jint n_batch) {
+                                                    jint n_ctx, jint read_threads, jint write_threads,
+                                                    jlong cores, jint n_batch, jboolean repack) {
     const std::string model_path = to_string(env, path);
     if (model_path.empty()) return 0;
 
@@ -396,6 +543,10 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstri
         mparams.n_gpu_layers = 0;
         mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
         mparams.check_tensors = false;
+        // Repacking lays the weights out for the phone's matrix instructions, which
+        // is most of the speed they bring. The copy is ordinary memory instead of a
+        // mapped file the system can drop, so the app asks for it only with room.
+        mparams.use_extra_bufts = repack == JNI_TRUE;
 
         model = llama_model_load_from_file(model_path.c_str(), mparams);
         if (model == nullptr) return 0;
@@ -404,8 +555,10 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstri
         cparams.n_ctx = static_cast<uint32_t>(n_ctx > 0 ? n_ctx : 4096);
         cparams.n_batch = static_cast<uint32_t>(n_batch > 0 ? n_batch : 512);
         cparams.n_ubatch = static_cast<uint32_t>(n_batch > 0 ? n_batch : 512);
-        cparams.n_threads = n_threads > 0 ? n_threads : 4;
-        cparams.n_threads_batch = n_threads > 0 ? n_threads : 4;
+        const int32_t reading = read_threads > 0 ? read_threads : 4;
+        const int32_t writing = write_threads > 0 ? write_threads : reading;
+        cparams.n_threads = writing;
+        cparams.n_threads_batch = reading;
         cparams.embeddings = false;
         // The KV cache stays in system memory: there is nowhere else for it to
         // go on a CPU-only engine.
@@ -424,6 +577,28 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstri
         session->ctx = ctx;
         session->vocab = llama_model_get_vocab(model);
         session->n_ctx = static_cast<int32_t>(llama_n_ctx(ctx));
+        session->want_read.store(reading);
+        session->want_write.store(writing);
+        session->max_threads = std::max(reading, writing);
+        session->can_trim = !llama_model_is_recurrent(model) && !llama_model_is_hybrid(model) &&
+                            llama_model_n_swa(model) == 0;
+
+        // One set of threads for the life of the model. Without it ggml starts and
+        // ends a set for every single token, and the ones waiting between two tokens
+        // spin at full clock; `poll = 0` lets them sleep. `cores` leaves out the slow
+        // cores: the threads finish each step together, so one of them on a slow core
+        // makes all the others wait, spinning. No pool is not an error, only slower.
+        const OnFastCores restore_after(0);
+        session->cores = static_cast<uint64_t>(cores);
+        ggml_threadpool_params pool = ggml_threadpool_params_default(session->max_threads);
+        pool.poll = 0;
+        for (int core = 0; core < 64; ++core) {
+            if ((static_cast<uint64_t>(cores) >> core) & 1u) pool.cpumask[core] = true;
+        }
+        session->threads = ggml_threadpool_new(&pool);
+        if (session->threads != nullptr) {
+            llama_attach_threadpool(ctx, session->threads, session->threads);
+        }
         llama_set_abort_callback(ctx, should_abort, session);
         return static_cast<jlong>(reinterpret_cast<intptr_t>(session));
     } catch (const std::exception & e) {
@@ -437,24 +612,37 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstri
     }
 }
 
+/**
+ * Asks for other thread counts. A running turn picks them up before its next decode,
+ * which is what lets a phone that is getting hot slow down in the middle of an answer.
+ */
 JNIEXPORT void JNICALL
 Java_com_corejbh_coradian_ai_LlamaBridge_nativeSetThreads(JNIEnv *, jobject, jlong handle,
-                                                         jint n_threads) {
+                                                         jint read_threads, jint write_threads) {
     Session * session = as_session(handle);
-    if (session == nullptr || session->ctx == nullptr) return;
-    // A generation owns the context until it returns. The thread count is read
-    // when a graph is built, so changing it under a running decode would change
-    // the arithmetic of a turn that has already started; the caller applies the
-    // mode at its next round instead.
-    if (session->busy.load()) return;
-    const int32_t n = n_threads > 0 ? n_threads : 4;
-    try {
-        llama_set_n_threads(session->ctx, n, n);
-    } catch (const std::exception & e) {
-        note_problem(std::string("native set threads failed: ") + e.what());
-    } catch (...) {
-        note_problem("native set threads failed: unknown native error");
+    if (session == nullptr) return;
+    if (read_threads > 0) session->want_read.store(read_threads);
+    if (write_threads > 0) session->want_write.store(write_threads);
+}
+
+/**
+ * The last generation as five numbers: prompt tokens, how many of them were kept from
+ * before, microseconds reading the rest, tokens written, microseconds writing them.
+ */
+JNIEXPORT jlongArray JNICALL
+Java_com_corejbh_coradian_ai_LlamaBridge_nativeStats(JNIEnv * env, jobject, jlong handle) {
+    Session * session = as_session(handle);
+    jlong values[5] = {0, 0, 0, 0, 0};
+    if (session != nullptr) {
+        values[0] = session->prompt_tokens.load();
+        values[1] = session->kept_tokens.load();
+        values[2] = session->read_micros.load();
+        values[3] = session->written_tokens.load();
+        values[4] = session->write_micros.load();
     }
+    jlongArray out = env->NewLongArray(5);
+    if (out != nullptr) env->SetLongArrayRegion(out, 0, 5, values);
+    return out;
 }
 
 JNIEXPORT void JNICALL
@@ -474,6 +662,7 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeFree(JNIEnv *, jobject, jlong han
     // caught too: this session is being discarded either way.
     try {
         if (session->ctx != nullptr) llama_free(session->ctx);
+        if (session->threads != nullptr) ggml_threadpool_free(session->threads);
         if (session->model != nullptr) llama_model_free(session->model);
     } catch (const std::exception & e) {
         note_problem(std::string("native free failed: ") + e.what());
@@ -581,10 +770,15 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeFormatChat(JNIEnv * env, jobject,
  * `sink.onToken` returning false stops the loop immediately — that is how the
  * Kotlin side ends a turn on a stop marker or a user cancel without waiting for
  * the model to finish.
+ *
+ * `settled` is how many messages at the front of the prompt will be there again, word
+ * for word, next time. The state after them is saved, so that the next question starts
+ * there instead of at the first word.
  */
 JNIEXPORT jstring JNICALL
 Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, jlong handle,
-                                                        jstring prompt, jint max_tokens,
+                                                        jstring prompt, jint settled,
+                                                        jint max_tokens,
                                                         jfloat temperature, jfloat top_p,
                                                         jobject sink) {
     Session * session = as_session(handle);
@@ -595,6 +789,11 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
         return to_jstring(env, "");
     }
     session->cancel.store(false);
+    session->prompt_tokens.store(0);
+    session->kept_tokens.store(0);
+    session->read_micros.store(0);
+    session->written_tokens.store(0);
+    session->write_micros.store(0);
 
     // The turn owns the context until this function returns, and the busy flag
     // has to come back on every path out — including the exception path, or one
@@ -623,29 +822,55 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
             return to_jstring(env, "");
         }
 
+        if (tokens.empty()) return to_jstring(env, "");
+
         const int32_t room = session->n_ctx - 16;
         if (static_cast<int32_t>(tokens.size()) >= room) {
             // Signal "the conversation no longer fits" to the caller.
             return to_jstring(env, "\u0001CONTEXT_FULL");
         }
 
+        const OnFastCores while_generating(session->cores);
         llama_synchronize(session->ctx);
-        llama_memory_clear(llama_get_memory(session->ctx), true);
+        const int64_t read_started = now_micros();
+        const size_t kept = rewind_to_shared(session, tokens);
+        session->prompt_tokens.store(static_cast<int64_t>(tokens.size()));
+        session->kept_tokens.store(static_cast<int64_t>(kept));
 
-        const int32_t n_batch = static_cast<int32_t>(llama_n_batch(session->ctx));
-        for (size_t offset = 0; offset < tokens.size();) {
+        // Where the state is worth saving: after the rules, which open every prompt,
+        // and before the newest question, where the next prompt will part from this one.
+        const size_t rules_end = coradian::prefix::message_start(tokens, tokens.front(), 1);
+        const size_t history_end = settled > 0
+            ? coradian::prefix::message_start(tokens, tokens.front(), static_cast<size_t>(settled)) : 0;
+        const std::vector<size_t> marks = {rules_end, history_end};
+
+        const size_t n_batch = llama_n_batch(session->ctx);
+        while (session->read.size() < tokens.size()) {
             if (session->cancel.load()) break;
-            const int32_t chunk = static_cast<int32_t>(
-                std::min<size_t>(static_cast<size_t>(n_batch), tokens.size() - offset));
-            llama_batch batch = llama_batch_get_one(tokens.data() + offset, chunk);
+            apply_threads(session);
+            const size_t offset = session->read.size();
+            const size_t stop = coradian::prefix::next_stop(offset, tokens.size(), n_batch, marks);
+            llama_batch batch = llama_batch_get_one(tokens.data() + offset, static_cast<int32_t>(stop - offset));
+            // Until it returns, the context is neither here nor there.
+            session->intact = false;
             if (llama_decode(session->ctx, batch) != 0) {
                 // A cancelled decode returns non-zero too, and is no failure.
                 if (session->cancel.load()) return to_jstring(env, "");
                 error = "DECODE_FAILED";
                 break;
             }
-            offset += static_cast<size_t>(chunk);
+            session->intact = true;
+            session->read.insert(session->read.end(), tokens.begin() + static_cast<std::ptrdiff_t>(offset),
+                                 tokens.begin() + static_cast<std::ptrdiff_t>(stop));
+            if (stop == rules_end) save_checkpoint(session, Checkpoint::Kind::RULES);
+            if (stop == history_end && history_end != rules_end) {
+                save_checkpoint(session, Checkpoint::Kind::HISTORY);
+            }
         }
+        // Stopped before the prompt was read: there is nothing to sample from.
+        if (error.empty() && session->read.size() < tokens.size()) return to_jstring(env, "");
+        if (error.empty()) save_checkpoint(session, Checkpoint::Kind::PROMPT);
+        session->read_micros.store(now_micros() - read_started);
 
         if (error.empty()) {
             llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
@@ -675,12 +900,15 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
             // wait here for the rest of the character instead of becoming '?'.
             std::string pending;
             bool stopped = false;
+            const int64_t write_started = now_micros();
             for (int32_t generated = 0; generated < max_tokens; ++generated) {
                 if (session->cancel.load()) break;
 
                 const llama_token id = llama_sampler_sample(chain, session->ctx, -1);
                 if (llama_vocab_is_eog(session->vocab, id)) break;
                 llama_sampler_accept(chain, id);
+                session->written_tokens.store(generated + 1);
+                session->write_micros.store(now_micros() - write_started);
 
                 const char * piece = piece_of(session->vocab, id, scratch);
                 if (piece == nullptr) break;
@@ -711,7 +939,11 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
 
                 llama_token next = id;
                 llama_batch batch = llama_batch_get_one(&next, 1);
+                apply_threads(session);
+                session->intact = false;
                 if (llama_decode(session->ctx, batch) != 0) break;
+                session->intact = true;
+                session->read.push_back(id);
             }
             // `pending` can only hold the start of a character the model never
             // finished (a stop token in the middle of a syllable). There is no text

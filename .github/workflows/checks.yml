@@ -36,6 +36,16 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
             "ndk;30.0.16248370" "cmake;3.22.1"
 
+      # Plain C++ with no Android in it, so a second is enough: what the engine keeps of a
+      # prompt, and what it does with half a character.
+      - name: Engine host tests
+        run: |
+          set -euo pipefail
+          for name in prefix_cache utf8; do
+            g++ -std=c++17 -Wall -Wextra -Iapp/src/main/cpp/llama-jni "tools/${name}_test.cpp" -o "$RUNNER_TEMP/$name"
+            "$RUNNER_TEMP/$name"
+          done
+
       - name: Unit tests and lint
         run: ./gradlew :app:testDebugUnitTest :app:lintDebug --no-daemon --stacktrace
 
@@ -45,6 +55,37 @@ jobs:
         run: |
           ./gradlew :app:assembleRelease -Pcoradian.unsignedRelease=true --no-daemon --stacktrace
           find app/build/outputs/apk/release -name '*.apk' -exec sha256sum {} +
+
+      # A build without its matrix instructions still works, only slow and hot, so nobody
+      # would notice. v1.1.13 shipped that way. Here it is looked at.
+      - name: Check the three engines in the APK
+        run: |
+          set -euo pipefail
+          apk="$(find app/build/outputs/apk/release -name '*.apk' -print -quit)"
+          unzip -q -o "$apk" 'lib/arm64-v8a/*' -d "$RUNNER_TEMP/apk"
+          cd "$RUNNER_TEMP/apk/lib/arm64-v8a"
+          bin="$(echo "$ANDROID_HOME"/ndk/30.0.16248370/toolchains/llvm/prebuilt/*/bin)"
+          count() { "$bin/llvm-objdump" -d --mattr=+dotprod,+i8mm,+fullfp16 "$1" | grep -cE "[[:space:]]($2)[[:space:]]" || true; }
+          for lib in libcoradian_llama libcoradian_llama_dotprod libcoradian_llama_i8mm; do
+            echo "$lib dot=$(count $lib.so 'sdot|udot') matrix=$(count $lib.so 'smmla|ummla|usmmla')"
+          done | tee engines.txt
+          grep -qE '^libcoradian_llama dot=0 matrix=0$' engines.txt
+          grep -qE '^libcoradian_llama_dotprod dot=[1-9][0-9]* matrix=0$' engines.txt
+          grep -qE '^libcoradian_llama_i8mm dot=[1-9][0-9]* matrix=[1-9][0-9]*$' engines.txt
+          if "$bin/llvm-readelf" -d libcoradian_abi.so | grep NEEDED | grep -E 'llama|whisper'; then
+            echo "::error::libcoradian_abi.so pulls an engine in"; exit 1
+          fi
+
+      - name: Assemble the preview APK
+        run: ./gradlew :app:assemblePreview --no-daemon --stacktrace
+
+      - name: Keep the preview APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: coradian-preview
+          path: app/build/outputs/apk/preview/*.apk
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Keep the APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2

@@ -45,6 +45,15 @@ object ThinkingMode {
     }
 
     /**
+     * What the model wrote in this turn, the way it stands in the context: after the
+     * closed block that [prepare] put in front of it. Qwen's own template keeps the block
+     * for the turn that is still going on, and with it the next round continues the text
+     * the engine already holds instead of reading the whole prompt again.
+     */
+    fun asWritten(text: String, reasoningModel: Boolean): String =
+        if (reasoningModel) CLOSED_BLOCK + text else text
+
+    /**
      * [prompt] with the reasoning block already closed when [reasoningModel] is
      * true. A prompt that already closes its block, or that does not end on an
      * assistant header, is returned untouched.

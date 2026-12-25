@@ -1,6 +1,9 @@
 package com.corejbh.coradian.ai
 
+import android.app.ActivityManager
 import android.content.Context
+import android.os.Build
+import android.os.PowerManager
 import com.corejbh.coradian.data.AppLanguage
 import com.corejbh.coradian.data.NoteHit
 import com.corejbh.coradian.data.SettingsStore
@@ -35,7 +38,12 @@ sealed interface AiEvent {
 
     data class NoteChanged(val path: String) : AiEvent
 
-    data class Done(val text: String, val elapsedMillis: Long, val tools: List<String>) : AiEvent
+    data class Done(
+        val text: String,
+        val elapsedMillis: Long,
+        val tools: List<String>,
+        val cost: AnswerCost? = null
+    ) : AiEvent
 
     data class Failed(val reason: Reason, val detail: String? = null) : AiEvent
 
@@ -99,27 +107,25 @@ class AiEngine(
 
     fun cancel() = slot.interrupt()
 
-    /**
-     * Moves the loaded engine to the thread count [fast] asks for.
-     *
-     * The count is set when a context starts, so the choice is pushed into the
-     * context that is already in memory instead of reloading a gigabyte of
-     * weights to change one number. A turn in flight owns the context and
-     * applies its own mode at its next round, so this stands aside rather than
-     * waiting behind it.
-     */
-    fun applyFastMode(fast: Boolean) = slot.whenIdle { active ->
-        LlamaBridge.setThreads(active, threadsFor(Runtime.getRuntime().availableProcessors(), fast))
+    /** How hot Android says the phone is: 0 for not at all, 3 and up for severe. */
+    private fun thermalStatus(): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return CpuProfile.THERMAL_NONE
+        val power = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        return power?.currentThermalStatus ?: CpuProfile.THERMAL_NONE
+    }
+
+    private fun availableMemory(): Long {
+        val info = ActivityManager.MemoryInfo()
+        (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.getMemoryInfo(info)
+        return info.availMem
     }
 
     /**
      * Loads the active model if it is not loaded yet. Only a turn calls this.
      *
-     * @param fast whether this load starts on `Fast` mode's thread ceiling; a
-     *   loaded context can be moved to the other count with [applyFastMode].
      * @return null on success, or the reason it could not be loaded.
      */
-    private suspend fun load(fast: Boolean): AiEvent.Reason? {
+    private suspend fun load(): AiEvent.Reason? {
         if (isLoaded()) return null
         if (!LlamaBridge.available()) return AiEvent.Reason.ENGINE_MISSING
         val file = models.file(settings.llamaModel) ?: models.firstModel()
@@ -136,9 +142,16 @@ class AiEngine(
         }
         inspectedArch = probe.takeIf { it.isNotBlank() }
 
-        val threads = threadsFor(Runtime.getRuntime().availableProcessors(), fast)
         val newHandle = withContext(Dispatchers.IO) {
-            LlamaBridge.load(file.absolutePath, CONTEXT_SIZE, threads, 512)
+            LlamaBridge.load(
+                path = file.absolutePath,
+                contextSize = CONTEXT_SIZE,
+                // The model is loaded with the most threads it may ever use; each turn
+                // then asks for what the phone's temperature allows.
+                threads = CpuProfile.threadsNow(CpuProfile.THERMAL_NONE),
+                cores = CpuProfile.mask(CpuProfile.fastCores),
+                repack = CpuProfile.mayRepack(availableMemory(), file.length())
+            )
         }
         if (newHandle == 0L) {
             val reason = LlamaBridge.lastError()
@@ -188,7 +201,7 @@ class AiEngine(
         // Say "loading the model" only when there is a model to load: after the
         // first question the wait is prefill, and the chat line says thinking.
         if (!isLoaded()) onEvent(AiEvent.LoadingModel)
-        val loadFailure = load(fast)
+        val loadFailure = load()
         if (loadFailure != null) {
             onEvent(AiEvent.Failed(loadFailure, detailFor(loadFailure)))
             return@turn
@@ -201,12 +214,8 @@ class AiEngine(
             return@turn
         }
 
-        // The mode is also the thread count: a turn that switched on `Fast`
-        // mid-chat gets the boost now, and one that switched it off loses it.
-        LlamaBridge.setThreads(
-            activeHandle,
-            threadsFor(Runtime.getRuntime().availableProcessors(), fast)
-        )
+        var threads = CpuProfile.threadsNow(thermalStatus())
+        LlamaBridge.setThreads(activeHandle, threads)
 
         // Fast also takes the network out of the turn: the web tool is the only
         // thing that waits on a lookup, so it is refused at the tool and named
@@ -228,7 +237,7 @@ class AiEngine(
             snapshot to if (question.isBlank()) emptyList()
             else vault.rankedSearch(question, snapshot.notes, limit = 12)
         }
-        val conversation = buildConversation(
+        val built = buildConversation(
             handle = activeHandle,
             language = language,
             snapshot = snapshot,
@@ -236,12 +245,18 @@ class AiEngine(
             fast = fast,
             turns = turns,
             hits = hits
-        ).toMutableList()
+        )
+        val conversation = built.toMutableList()
+        // The question as the model gets it, with the notes in front of it. Everything
+        // before it will stand in the next prompt unchanged; it will not, because the
+        // notes belong to this question only.
+        val asked = built.lastOrNull { it.role == "user" }
 
         val usedTools = ArrayList<String>()
         val startedAt = System.currentTimeMillis()
         val answerBudget = tokenBudget(fast)
         var final = ""
+        var cost: AnswerCost? = null
         // A reasoning model is told to start its answer, not a thought: the
         // prompt closes the block before the first token (see [ThinkingMode]).
         val reasoningModel = ThinkingMode.reasons(inspectedArch, loadedModelName())
@@ -249,7 +264,7 @@ class AiEngine(
         withContext(Dispatchers.IO) {
             repeat(MAX_TOOL_ROUNDS + 1) { round ->
                 if (slot.interrupted) return@withContext
-                val fitted = fitConversation(activeHandle, conversation, reservedTokens = answerBudget)
+                val fitted = fitConversation(activeHandle, conversation, asked, answerBudget)
                 val prompt = ThinkingMode.prepare(
                     LlamaBridge.formatChat(
                         activeHandle,
@@ -270,11 +285,19 @@ class AiEngine(
                 val think = ThinkFilter(startInsideThink)
                 val raw = StringBuilder()
                 val streamed = StringBuilder()
+                var pieces = 0
                 var thinking = think.thinking
                 if (thinking) onEvent(AiEvent.Thinking(true))
                 val sink = object : LlamaBridge.TokenSink {
                     override fun onToken(piece: String): Boolean {
                         if (slot.interrupted) return false
+                        if (++pieces % THERMAL_CHECK_EVERY == 0) {
+                            val allowed = CpuProfile.threadsNow(thermalStatus())
+                            if (allowed != threads) {
+                                threads = allowed
+                                LlamaBridge.setThreads(activeHandle, allowed)
+                            }
+                        }
                         raw.append(piece)
                         val outsideThink = think.push(piece)
                         if (think.thinking != thinking) {
@@ -291,8 +314,10 @@ class AiEngine(
                 }
 
                 val result = LlamaBridge.generate(
-                    activeHandle, prompt, answerBudget, TEMPERATURE, TOP_P, sink
+                    activeHandle, prompt, asked?.let { fitted.indexOf(it) }?.coerceAtLeast(0) ?: 0,
+                    answerBudget, TEMPERATURE, TOP_P, sink
                 )
+                LlamaBridge.lastCost(activeHandle)?.let { round -> cost = cost?.plus(round) ?: round }
                 val tail = gate.push(think.flush()) + gate.flush()
                 if (tail.isNotEmpty()) {
                     streamed.append(tail)
@@ -327,7 +352,7 @@ class AiEngine(
                         // Malformed call: tell the model what was wrong and let
                         // it try once more without it becoming a dead end.
                         if (round < MAX_TOOL_ROUNDS) {
-                            conversation += AiMessage("assistant", text)
+                            conversation += AiMessage("assistant", ThinkingMode.asWritten(text, reasoningModel))
                             conversation += AiMessage(
                                 "user",
                                 "That tool call was not valid. Use exactly <tool>{\"name\":\"...\",\"args\":{...}}</tool>, or answer directly."
@@ -351,17 +376,30 @@ class AiEngine(
                 (toolResult.createdNote ?: toolResult.openedNote)?.let { onEvent(AiEvent.NoteChanged(it)) }
 
                 if (visibleText.isNotEmpty() && streamed.isBlank()) onEvent(AiEvent.Token(visibleText))
-                conversation += AiMessage("assistant", text)
-                conversation += AiMessage("tool", toolResult.text)
+                conversation += AiMessage("assistant", ThinkingMode.asWritten(text, reasoningModel))
+                // A long note is cut to the room that is left: the question and the notes
+                // already found stay, and so does the space for the answer.
+                val room = contextLimit(activeHandle, answerBudget) -
+                    LlamaBridge.countTokens(activeHandle, PromptFit.render(conversation)) - TOOL_WRAPPING
+                conversation += AiMessage(
+                    "tool",
+                    PromptFit.shorten(toolResult.text, maxOf(room, MIN_TOOL_RESULT)) {
+                        LlamaBridge.countTokens(activeHandle, it)
+                    }
+                )
                 final = visibleText
             }
         }
 
-        onEvent(AiEvent.Done(final, System.currentTimeMillis() - startedAt, usedTools))
+        onEvent(AiEvent.Done(final, System.currentTimeMillis() - startedAt, usedTools, cost))
     }
 
     /**
      * The system message plus the turns, fitted to the context window.
+     *
+     * What changes with each question (the notes, the date, the size of the vault) goes
+     * into the newest question and not into the system message. The rules and the older
+     * turns then read the same every time, and the engine does not read them again.
      *
      * The vault context is the one part that grows with the answer's budget, so
      * it is the part that gives way: sizes from a page of notes down to none are
@@ -381,24 +419,29 @@ class AiEngine(
     ): List<AiMessage> {
         val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         val room = contextLimit(handle, tokenBudget(fast)) - toolReserve(fast)
+        val system = AiMessage("system", Prompt.system(language, webEnabled, fast))
+        val newest = turns.indexOfLast { it.role == "user" }
         var smallest = emptyList<AiMessage>()
         for (budget in contextBudgets(fast)) {
-            val system = Prompt.system(
-                language = language,
-                today = today,
-                noteCount = snapshot.notes.size,
-                folderCount = snapshot.folders.size,
-                webEnabled = webEnabled,
-                fast = fast,
-                vaultContext = VaultContext.build(hits, snapshot.notes, budget)
-            )
+            val withNotes = turns.mapIndexed { index, turn ->
+                if (index != newest) turn else turn.copy(
+                    content = Prompt.question(
+                        question = turn.content,
+                        today = today,
+                        noteCount = snapshot.notes.size,
+                        folderCount = snapshot.folders.size,
+                        vaultContext = VaultContext.build(hits, snapshot.notes, budget)
+                    )
+                )
+            }
             val candidate = fitConversation(
                 handle,
-                listOf(AiMessage("system", system)) + turns,
+                listOf(system) + withNotes,
+                question = withNotes.getOrNull(newest),
                 reservedTokens = tokenBudget(fast)
             )
             smallest = candidate
-            val tokens = LlamaBridge.countTokens(handle, renderForCounting(handle, candidate))
+            val tokens = LlamaBridge.countTokens(handle, PromptFit.render(candidate))
             if (tokens in 0..room) return candidate
         }
         return smallest
@@ -407,57 +450,27 @@ class AiEngine(
     private fun contextLimit(handle: Long, reservedTokens: Int = MAX_NEW_TOKENS): Int =
         (LlamaBridge.contextSize(handle) - reservedTokens - 16).coerceAtLeast(512)
 
-    /**
-     * Drops the oldest turns until the prompt fits, keeping the system message
-     * and the newest exchange. A model with a 4k context and a long chat would
-     * otherwise fail in the middle of an answer.
-     */
-    fun fitConversation(handle: Long, conversation: List<AiMessage>, reservedTokens: Int): List<AiMessage> {
-        if (conversation.isEmpty()) return conversation
-        val limit = contextLimit(handle, reservedTokens)
-        var working = conversation
-        var prompt = renderForCounting(handle, working)
-        var tokens = LlamaBridge.countTokens(handle, prompt)
-        var attempts = 0
-        while (tokens > limit && working.size > 2 && attempts < 40) {
-            val system = working.first()
-            val rest = working.drop(1)
-            // Drop from the front, but keep the newest two turns.
-            val dropCount = if (rest.size > 2) 1 else break
-            working = listOf(system) + rest.drop(dropCount)
-            prompt = renderForCounting(handle, working)
-            tokens = LlamaBridge.countTokens(handle, prompt)
-            attempts++
-        }
-        return working
-    }
-
-    private fun renderForCounting(handle: Long, messages: List<AiMessage>): String =
-        messages.joinToString("\n") { "${it.role}: ${it.content}" }
+    /** [conversation] fitted to the window with [reservedTokens] left for the answer. */
+    private fun fitConversation(
+        handle: Long,
+        conversation: List<AiMessage>,
+        question: AiMessage?,
+        reservedTokens: Int
+    ): List<AiMessage> = PromptFit.dropOldest(
+        conversation, question, contextLimit(handle, reservedTokens)
+    ) { LlamaBridge.countTokens(handle, it) }
 
     companion object {
         const val CONTEXT_SIZE = 4096
 
-        /**
-         * The most CPU threads one turn may use.
-         *
-         * One core is always left to the UI (the `- 1` above). The ceiling is
-         * the heat control: v1.1.7 let a turn take six threads, which pinned
-         * every big core, and the phone got hot enough to throttle in the
-         * middle of an answer — which makes the turn slower, not faster. Four
-         * keeps prefill quick and leaves the throttling to longer sessions
-         * instead of every question.
-         */
-        const val CPU_THREADS_MAX = 4
+        /** Written pieces between two looks at the phone's temperature: about a second. */
+        const val THERMAL_CHECK_EVERY = 16
 
-        /**
-         * The `Fast` mode ceiling: every core but one, up to six.
-         *
-         * Four stays the default because heat, not arithmetic, is what ends a
-         * long session on a phone. A user who asks for Fast is choosing that
-         * trade for the turns they ask for, and can switch it off again.
-         */
-        const val FAST_CPU_THREADS_MAX = 6
+        /** A tool result is never cut below this many tokens. */
+        const val MIN_TOOL_RESULT = 200
+
+        /** Tokens the chat template puts around a tool result, with some to spare. */
+        const val TOOL_WRAPPING = 32
 
         /**
          * Room for an answer that uses a tool and then writes the reply in the
@@ -518,13 +531,6 @@ class AiEngine(
          */
         fun contextBudgets(fast: Boolean): IntArray =
             if (fast) FAST_CONTEXT_BUDGETS else CONTEXT_BUDGETS
-
-        /**
-         * Threads one turn may take: one core always stays with the UI, and the
-         * ceiling is the mode's.
-         */
-        fun threadsFor(cores: Int, fast: Boolean): Int =
-            (cores - 1).coerceIn(2, if (fast) FAST_CPU_THREADS_MAX else CPU_THREADS_MAX)
 
         /**
          * Whether this turn may reach the network at all. Fast never does: the

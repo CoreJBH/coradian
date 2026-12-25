@@ -50,17 +50,20 @@ A vault of plain Markdown files, plus a local agent that can read them.
 * **The agent is local.** `llama.cpp` (v1.1.1 — `qwen35`, `qwen3next`, `qwen2`) runs a
   GGUF model you download or import, on the phone's CPU. There is no GPU backend and no
   GPU switch: v1.1.9 removed Vulkan after it measured slower than the CPU on a phone,
-  ran hot, and turned a small model's answers into repeated tokens. The engine takes
-  two to four threads — one core stays with the UI, and the ceiling is what keeps the
-  phone from throttling in the middle of an answer. Nothing is loaded until you ask the
+  ran hot, and turned a small model's answers into repeated tokens. The engine is
+  built three times and the phone gets the build for its processor: the dot-product and
+  matrix instructions of newer phones do most of the work where they exist. It reads
+  with up to four threads and writes with up to three, on the fast cores only, and with
+  fewer when Android says the phone is getting hot. It also keeps what it has read: the
+  next question reads the new part of the chat, not all of it. The line under an answer
+  says how long reading took and how fast it wrote. Nothing is loaded until you ask the
   first question, and `AI OFF` frees it again — 0 MB of model memory while you are only
   reading notes.
 * **`Fast` mode.** One tap in the chat bar (the `⚡ Fast` capsule) trades the full answer
   for a quicker one: the reply is capped at 384 tokens with a one-or-two-sentence
-  instruction, the vault excerpt shrinks to a short page, the DuckDuckGo lookup is left
-  out of the turn entirely, and the engine may take up to six threads. Off by default,
-  saved with the other settings, and applied to the model that is already loaded — no
-  reload of a gigabyte of weights to change one number.
+  instruction, the vault excerpt shrinks to a short page, and the DuckDuckGo lookup is
+  left out of the turn entirely. It takes no extra cores: until v1.1.13 it did, and that
+  only made the phone hot. Off by default and saved with the other settings.
 * **Five tools, no more.** `search_notes`, `read_note`, `create_note`, `append_note`,
   `web_search`. The first four touch only the vault; the fifth sends a search string to
   DuckDuckGo and nothing else, and only while `Web` is on, which it is not until you
@@ -108,6 +111,15 @@ cpp/
   llama/ whisper/       vendored sources at their pinned upstream commits
   coradian_abi.c        the JNI ABI marker Gradle describes and packages
 ```
+
+`llama-jni/` is configured three times and gives three libraries:
+`libcoradian_llama.so` for every arm64 phone, `_dotprod` for ARMv8.2 phones with the
+dot-product instructions, and `_i8mm` for phones that also have the 8-bit matrix
+instructions. `CpuProfile.kt` reads `/proc/cpuinfo` and loads exactly one.
+
+To try a change on a phone without touching the installed app and its notes, build the
+`preview` type: `./gradlew :app:assemblePreview`. It is the release build under another
+application id, signed with the debug key. Every pull request has one among its files.
 
 `GGML_VULKAN` is forced `OFF` in `llama-jni/CMakeLists.txt`, so the engine builds
 without a GPU backend, without Vulkan/SPIR-V headers to vendor, and without the host

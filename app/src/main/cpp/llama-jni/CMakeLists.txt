@@ -39,14 +39,21 @@ set(GGML_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
-# No -march=fancy: an APK installs on every arm64 device from Android 8 up, and
-# a dotprod/i8mm kernel would fault on the older cores. ggml's own NEON paths
-# are used at the armv8-a baseline.
-set(GGML_CPU_ARM_ARCH "" CACHE STRING "" FORCE)
+# The APK installs on every arm64 device from Android 8 up, and a dotprod or i8mm
+# kernel would fault on the older cores. So this project is built once per kind of
+# processor, and the app loads the build its phone can run (CpuProfile.kt).
+# CORADIAN_ARM_ARCH is the -march for ggml's kernels, empty for the armv8-a baseline;
+# CORADIAN_ENGINE_SUFFIX names the library. Only the kernels are compiled for it: the
+# bridge and libllama stay at the baseline.
+set(CORADIAN_ARM_ARCH "" CACHE STRING "-march for the ggml CPU kernels")
+set(CORADIAN_ENGINE_SUFFIX "" CACHE STRING "suffix of the library name")
+set(GGML_CPU_ARM_ARCH "${CORADIAN_ARM_ARCH}" CACHE STRING "" FORCE)
 
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../llama ${CMAKE_CURRENT_BINARY_DIR}/llama)
 
 add_library(coradian_llama SHARED coradian_llama.cpp)
+set_target_properties(coradian_llama PROPERTIES
+    OUTPUT_NAME "coradian_llama${CORADIAN_ENGINE_SUFFIX}")
 
 target_link_libraries(coradian_llama PRIVATE llama ggml)
 target_link_libraries(coradian_llama PRIVATE android log)
