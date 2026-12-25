@@ -115,6 +115,13 @@ class ModelCatalogTest {
     }
 
     @Test
+    fun `Bonsai stands first only where its code is fast`() {
+        assertEquals(ModelCatalog.Choice.COMPRESSED, ModelCatalog.Choice.shown(matrix = true).first())
+        assertEquals(ModelCatalog.Choice.COMPRESSED, ModelCatalog.Choice.shown(matrix = false).last())
+        listOf(true, false).forEach { assertEquals(3, ModelCatalog.Choice.shown(it).toSet().size) }
+    }
+
+    @Test
     fun `packings of another engine are not offered`() {
         val repo = ModelCatalog.Choice.COMPRESSED.candidate
         listOf("B-PQ2_0.gguf", "B-PTQ1_0.gguf", "B-PQ2_0-MTP-Q8_0.gguf", "B-DFlash2-BF16.gguf").forEach {

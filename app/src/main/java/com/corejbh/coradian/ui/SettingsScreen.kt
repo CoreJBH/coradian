@@ -30,6 +30,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.corejbh.coradian.BuildConfig
+import com.corejbh.coradian.ai.CpuProfile
 import com.corejbh.coradian.ai.ModelCandidate
 import com.corejbh.coradian.ai.ModelCatalog
 import com.corejbh.coradian.ai.NativeLoader
@@ -105,7 +106,7 @@ fun SettingsScreen(
                 onCheckedChange = onToggleAi
             )
             Section(strings.chooseModel, strings.chooseModelDetail)
-            ModelCatalog.Choice.entries.forEach { choice ->
+            ModelCatalog.Choice.shown(matrix = CpuProfile.Engine.I8MM in CpuProfile.engines).forEach { choice ->
                 ModelChoiceRow(
                     choice = choice,
                     state = state,

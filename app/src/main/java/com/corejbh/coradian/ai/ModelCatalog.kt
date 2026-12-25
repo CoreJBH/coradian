@@ -199,7 +199,17 @@ object ModelCatalog {
 
     /** The three models a person is asked to choose from, lightest first. */
     enum class Choice(val candidate: ModelCandidate) {
-        QUICK(QWEN_2B), COMPRESSED(BONSAI_4B), SMART(QWEN_4B)
+        QUICK(QWEN_2B), COMPRESSED(BONSAI_4B), SMART(QWEN_4B);
+
+        companion object {
+            /**
+             * The order they are shown in. Bonsai stands first, where the processor has the
+             * [matrix] instructions its code is written for; elsewhere it is the slowest of
+             * the three to read a question, and stands last.
+             */
+            fun shown(matrix: Boolean): List<Choice> =
+                if (matrix) listOf(COMPRESSED, QUICK, SMART) else listOf(QUICK, SMART, COMPRESSED)
+        }
     }
 
     fun curated(): List<ModelCandidate> = Choice.entries.map { it.candidate }
