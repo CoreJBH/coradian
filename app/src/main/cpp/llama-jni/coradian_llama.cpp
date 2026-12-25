@@ -280,6 +280,15 @@ struct Session {
     int32_t n_ctx = 0;
 };
 
+/**
+ * Asked by the engine between the steps of a decode, so a cancel also stops a
+ * long prompt in the middle: a 512-token batch takes many seconds on a phone,
+ * and the token loop looks at the flag only between batches.
+ */
+bool should_abort(void * data) {
+    return static_cast<Session *>(data)->cancel.load();
+}
+
 Session * as_session(jlong handle) {
     return reinterpret_cast<Session *>(static_cast<intptr_t>(handle));
 }
@@ -415,6 +424,7 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstri
         session->ctx = ctx;
         session->vocab = llama_model_get_vocab(model);
         session->n_ctx = static_cast<int32_t>(llama_n_ctx(ctx));
+        llama_set_abort_callback(ctx, should_abort, session);
         return static_cast<jlong>(reinterpret_cast<intptr_t>(session));
     } catch (const std::exception & e) {
         note_problem(std::string("native load failed: ") + e.what());
@@ -451,10 +461,13 @@ JNIEXPORT void JNICALL
 Java_com_corejbh_coradian_ai_LlamaBridge_nativeFree(JNIEnv *, jobject, jlong handle) {
     Session * session = as_session(handle);
     if (session == nullptr) return;
-    // A generation running on another thread owns the context; wait for it to
-    // notice the cancel flag before tearing the context down under it.
-    session->cancel.store(true);
-    for (int i = 0; i < 400 && session->busy.load(); ++i) {
+    // A generation running on another thread owns the context, so it has to be
+    // over first, however long that takes: this used to give up after two
+    // seconds and free the context under a prompt that was still being read.
+    // Kotlin frees only between turns (ModelSlot), so this is the second lock.
+    // The flag is set each time round because a generation clears it as it starts.
+    while (session->busy.load()) {
+        session->cancel.store(true);
         usleep(5000);
     }
     // Teardown talks to the same driver that may have just thrown, so it is
@@ -626,6 +639,8 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
                 std::min<size_t>(static_cast<size_t>(n_batch), tokens.size() - offset));
             llama_batch batch = llama_batch_get_one(tokens.data() + offset, chunk);
             if (llama_decode(session->ctx, batch) != 0) {
+                // A cancelled decode returns non-zero too, and is no failure.
+                if (session->cancel.load()) return to_jstring(env, "");
                 error = "DECODE_FAILED";
                 break;
             }

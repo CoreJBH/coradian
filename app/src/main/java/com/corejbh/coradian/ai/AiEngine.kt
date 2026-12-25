@@ -7,8 +7,6 @@ import com.corejbh.coradian.data.SettingsStore
 import com.corejbh.coradian.data.VaultRepository
 import com.corejbh.coradian.data.VaultSnapshot
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
@@ -67,7 +65,7 @@ data class AiMessage(val role: String, val content: String)
  * Ownership is deliberately narrow. The model handle lives here and nowhere
  * else: [load] is called the first time a question needs it, [unload] frees it,
  * and between those moments the app holds no model memory at all. A generation
- * runs on the io dispatcher, one at a time ([generationLock]), and every tool
+ * runs on the io dispatcher, one at a time ([ModelSlot.turn]), and every tool
  * call goes through [AgentTools], so the only effects an answer can have are
  * the five tools' effects on the vault.
  *
@@ -83,36 +81,23 @@ class AiEngine(
     private val models: ModelStore
 ) {
 
-    private val loadLock = Mutex()
-    private val generationLock = Mutex()
-    private var handle: Long = 0L
-    private var loadedPath: String? = null
+    private val slot = ModelSlot(cancel = LlamaBridge::cancel, free = LlamaBridge::free)
 
     /** The architecture the last inspected model file declares, when it had one. */
     @Volatile
     private var inspectedArch: String? = null
 
-    @Volatile
-    private var cancelled = false
+    fun isLoaded(): Boolean = slot.handle != 0L
 
-    fun isLoaded(): Boolean = handle != 0L
+    fun loadedModelName(): String? = slot.loadedPath?.let { File(it).name }
 
-    fun loadedModelName(): String? = loadedPath?.let { File(it).name }
+    /**
+     * Frees the model, now when it is idle. A running turn is stopped and the
+     * model goes when that turn has let go of it, so this never waits.
+     */
+    fun unload() = slot.release()
 
-    /** Frees the model immediately. Calls are safe while idle. */
-    fun unload() {
-        cancelled = true
-        if (handle != 0L) {
-            LlamaBridge.free(handle)
-            handle = 0L
-            loadedPath = null
-        }
-    }
-
-    fun cancel() {
-        cancelled = true
-        if (handle != 0L) LlamaBridge.cancel(handle)
-    }
+    fun cancel() = slot.interrupt()
 
     /**
      * Moves the loaded engine to the thread count [fast] asks for.
@@ -123,30 +108,19 @@ class AiEngine(
      * applies its own mode at its next round, so this stands aside rather than
      * waiting behind it.
      */
-    suspend fun applyFastMode(fast: Boolean) {
-        if (!generationLock.tryLock()) return
-        try {
-            val active = handle
-            if (active != 0L) {
-                LlamaBridge.setThreads(
-                    active,
-                    threadsFor(Runtime.getRuntime().availableProcessors(), fast)
-                )
-            }
-        } finally {
-            generationLock.unlock()
-        }
+    fun applyFastMode(fast: Boolean) = slot.whenIdle { active ->
+        LlamaBridge.setThreads(active, threadsFor(Runtime.getRuntime().availableProcessors(), fast))
     }
 
     /**
-     * Loads the active model if it is not loaded yet.
+     * Loads the active model if it is not loaded yet. Only a turn calls this.
      *
      * @param fast whether this load starts on `Fast` mode's thread ceiling; a
      *   loaded context can be moved to the other count with [applyFastMode].
      * @return null on success, or the reason it could not be loaded.
      */
-    suspend fun load(fast: Boolean = false): AiEvent.Reason? = loadLock.withLock {
-        if (handle != 0L) return null
+    private suspend fun load(fast: Boolean): AiEvent.Reason? {
+        if (isLoaded()) return null
         if (!LlamaBridge.available()) return AiEvent.Reason.ENGINE_MISSING
         val file = models.file(settings.llamaModel) ?: models.firstModel()
             ?: return AiEvent.Reason.MODEL_MISSING
@@ -179,11 +153,9 @@ class AiEngine(
                 else -> AiEvent.Reason.MODEL_LOAD_FAILED
             }
         }
-        handle = newHandle
-        loadedPath = file.absolutePath
+        slot.fill(newHandle, file.absolutePath)
         if (settings.llamaModel != file.name) settings.llamaModel = file.name
-        cancelled = false
-        null
+        return null
     }
 
     /**
@@ -212,21 +184,21 @@ class AiEngine(
         webEnabled: Boolean,
         fast: Boolean = false,
         onEvent: (AiEvent) -> Unit
-    ) = generationLock.withLock {
-        cancelled = false
+    ) = slot.turn {
         // Say "loading the model" only when there is a model to load: after the
         // first question the wait is prefill, and the chat line says thinking.
         if (!isLoaded()) onEvent(AiEvent.LoadingModel)
         val loadFailure = load(fast)
         if (loadFailure != null) {
             onEvent(AiEvent.Failed(loadFailure, detailFor(loadFailure)))
-            return@withLock
+            return@turn
         }
 
-        var activeHandle = handle
-        if (activeHandle == 0L) {
-            onEvent(AiEvent.Failed(AiEvent.Reason.GENERATION_FAILED))
-            return@withLock
+        // Stopped, or the model turned off, while it was still loading.
+        val activeHandle = slot.handle
+        if (slot.interrupted || activeHandle == 0L) {
+            onEvent(AiEvent.Done("", 0L, emptyList()))
+            return@turn
         }
 
         // The mode is also the thread count: a turn that switched on `Fast`
@@ -272,11 +244,11 @@ class AiEngine(
         var final = ""
         // A reasoning model is told to start its answer, not a thought: the
         // prompt closes the block before the first token (see [ThinkingMode]).
-        val reasoningModel = ThinkingMode.reasons(inspectedArch, loadedPath?.let { File(it).name })
+        val reasoningModel = ThinkingMode.reasons(inspectedArch, loadedModelName())
 
         withContext(Dispatchers.IO) {
             repeat(MAX_TOOL_ROUNDS + 1) { round ->
-                if (cancelled) return@withContext
+                if (slot.interrupted) return@withContext
                 val fitted = fitConversation(activeHandle, conversation, reservedTokens = answerBudget)
                 val prompt = ThinkingMode.prepare(
                     LlamaBridge.formatChat(
@@ -302,7 +274,7 @@ class AiEngine(
                 if (thinking) onEvent(AiEvent.Thinking(true))
                 val sink = object : LlamaBridge.TokenSink {
                     override fun onToken(piece: String): Boolean {
-                        if (cancelled) return false
+                        if (slot.interrupted) return false
                         raw.append(piece)
                         val outsideThink = think.push(piece)
                         if (think.thinking != thinking) {
@@ -327,7 +299,7 @@ class AiEngine(
                     onEvent(AiEvent.Token(tail))
                 }
 
-                if (cancelled) return@withContext
+                if (slot.interrupted) return@withContext
                 when (result) {
                     LlamaBridge.CONTEXT_FULL -> {
                         onEvent(AiEvent.Failed(AiEvent.Reason.CONTEXT_FULL))
@@ -385,10 +357,6 @@ class AiEngine(
             }
         }
 
-        if (cancelled) {
-            onEvent(AiEvent.Done(final, System.currentTimeMillis() - startedAt, usedTools))
-            return@withLock
-        }
         onEvent(AiEvent.Done(final, System.currentTimeMillis() - startedAt, usedTools))
     }
 
