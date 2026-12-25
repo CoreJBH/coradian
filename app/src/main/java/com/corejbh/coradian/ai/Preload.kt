@@ -1,6 +1,7 @@
 package com.corejbh.coradian.ai
 
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 
 /**
@@ -63,4 +64,26 @@ object Preload {
     }
 
     private const val STATE_SUFFIX = ".state"
+}
+
+/**
+ * Remembers on disk that loading ahead has begun and not ended.
+ *
+ * A model or a phone the engine cannot handle ends the whole app, and with loading at the
+ * start of the app that would happen again at every start. So after a load ahead that never
+ * ended, the model waits for a question, until an answer has shown that it works.
+ */
+class PreloadMark(private val file: File) {
+
+    /** @return false when the last one never ended, or nothing can be written down. */
+    fun begin(): Boolean = try {
+        file.parentFile?.mkdirs()
+        file.createNewFile()
+    } catch (_: IOException) {
+        false
+    }
+
+    fun end() {
+        file.delete()
+    }
 }
