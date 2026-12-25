@@ -238,16 +238,18 @@ class AiEngine(
             val snapshot = vault.snapshot()
             snapshot to search(questions, snapshot.notes)
         }
+        val sampling = Sampling.forModel(inspectedArch)
+        val format = ToolFormat.forModel(inspectedArch)
         val built = buildConversation(
             handle = activeHandle,
             language = language,
             snapshot = snapshot,
             webEnabled = webAllowed,
             fast = fast,
+            format = format,
             turns = turns,
             lookup = lookup
         )
-        val sampling = Sampling.forModel(inspectedArch)
         val conversation = built.toMutableList()
         // The question as the model gets it, with the notes in front of it. Everything
         // before it will stand in the next prompt unchanged; it will not, because the
@@ -280,7 +282,7 @@ class AiEngine(
                     return@withContext
                 }
 
-                val gate = TagStreamFilter()
+                val gate = TagStreamFilter(format.open, format.close)
                 // A thinking template may already have opened the reasoning
                 // block in the prompt; the answer then starts mid-block.
                 val startInsideThink = prompt.trimEnd().endsWith(ThinkFilter.OPEN)
@@ -317,7 +319,7 @@ class AiEngine(
 
                 val result = LlamaBridge.generate(
                     activeHandle, prompt, asked?.let { fitted.indexOf(it) }?.coerceAtLeast(0) ?: 0,
-                    answerBudget, sampling, sink
+                    answerBudget, sampling, format.grammar(webAllowed), sink
                 )
                 LlamaBridge.lastCost(activeHandle)?.let { round -> cost = cost?.plus(round) ?: round }
                 val tail = gate.push(think.flush()) + gate.flush()
@@ -349,16 +351,13 @@ class AiEngine(
 
                 if (call == null) {
                     final = visibleText
-                    val leftoverCall = text.contains(ToolCallParser.OPEN)
+                    val leftoverCall = ToolCallParser.opening(text) >= 0
                     if (leftoverCall) {
                         // Malformed call: tell the model what was wrong and let
                         // it try once more without it becoming a dead end.
                         if (round < MAX_TOOL_ROUNDS) {
                             conversation += AiMessage("assistant", ThinkingMode.asWritten(text, reasoningModel))
-                            conversation += AiMessage(
-                                "user",
-                                "That tool call was not valid. Use exactly <tool>{\"name\":\"...\",\"args\":{...}}</tool>, or answer directly."
-                            )
+                            conversation += AiMessage("user", format.correction)
                             return@repeat
                         }
                     }
@@ -383,8 +382,7 @@ class AiEngine(
                 // already found stay, and so does the space for the answer.
                 val room = contextLimit(activeHandle, answerBudget) -
                     LlamaBridge.countTokens(activeHandle, PromptFit.render(conversation)) - TOOL_WRAPPING
-                conversation += AiMessage(
-                    "tool",
+                conversation += format.result(
                     PromptFit.shorten(toolResult.text, room.coerceIn(MIN_TOOL_RESULT, MAX_TOOL_RESULT)) {
                         LlamaBridge.countTokens(activeHandle, it)
                     }
@@ -415,12 +413,13 @@ class AiEngine(
         snapshot: VaultSnapshot,
         webEnabled: Boolean,
         fast: Boolean,
+        format: ToolFormat,
         turns: List<AiMessage>,
         lookup: Lookup
     ): List<AiMessage> {
         val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         val room = contextLimit(handle, tokenBudget(fast)) - toolReserve(fast)
-        val system = AiMessage("system", Prompt.system(language, webEnabled, fast))
+        val system = AiMessage("system", Prompt.system(language, webEnabled, fast, format))
         val newest = turns.indexOfLast { it.role == "user" }
         var smallest = emptyList<AiMessage>()
         for (budget in contextBudgets(fast)) {

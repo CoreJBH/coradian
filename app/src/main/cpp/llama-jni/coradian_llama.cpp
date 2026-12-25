@@ -782,6 +782,7 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
                                                         jfloat temperature, jfloat top_p,
                                                         jint top_k, jfloat repeat_penalty,
                                                         jfloat presence_penalty,
+                                                        jstring tool_grammar,
                                                         jobject sink) {
     Session * session = as_session(handle);
     if (session == nullptr) return to_jstring(env, "");
@@ -886,6 +887,16 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
                     if (chain != nullptr) llama_sampler_free(chain);
                 }
             } sampler_guard{chain};
+            // Silent until the model opens a tool call; from there on only a well-formed
+            // one can be written. A grammar that does not parse leaves the model free.
+            const std::string grammar = to_string(env, tool_grammar);
+            if (!grammar.empty()) {
+                const char * trigger = "[\\s\\S]*?(<tool_call>[\\s\\S]*)";
+                llama_sampler * rules = llama_sampler_init_grammar_lazy_patterns(
+                    session->vocab, grammar.c_str(), "root", &trigger, 1, nullptr, 0);
+                if (rules != nullptr) llama_sampler_chain_add(chain, rules);
+                else note_problem("the tool grammar did not parse");
+            }
             // Penalties come first: a small model that repeats a token drifts into
             // Chinese characters and then loops on them. They look back 256 tokens; how
             // hard they push is the model's own setting (Sampling.kt).
@@ -908,8 +919,9 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
                 if (session->cancel.load()) break;
 
                 const llama_token id = llama_sampler_sample(chain, session->ctx, -1);
+                // The call above has told the chain which token it was. Telling it again
+                // halved the penalties' window, and a grammar would fail on it.
                 if (llama_vocab_is_eog(session->vocab, id)) break;
-                llama_sampler_accept(chain, id);
                 session->written_tokens.store(generated + 1);
                 session->write_micros.store(now_micros() - write_started);
 

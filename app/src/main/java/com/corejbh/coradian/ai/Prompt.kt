@@ -26,7 +26,8 @@ object Prompt {
     fun system(
         language: AppLanguage,
         webEnabled: Boolean,
-        fast: Boolean = false
+        fast: Boolean = false,
+        tools: ToolFormat = ToolFormat.TAG
     ): String {
         val answerIn = when (language) {
             AppLanguage.KO -> "Korean (한국어)"
@@ -46,17 +47,7 @@ object Prompt {
                 )
             }
             appendLine()
-            appendLine("You can use these tools. To call one, write exactly one tag and nothing after it:")
-            appendLine("<tool>{\"name\":\"TOOL\",\"args\":{...}}</tool>")
-            appendLine()
-            appendLine("search_notes {\"query\":\"words\"} — find notes by title or content.")
-            appendLine("read_note {\"path\":\"folder/name.md\"} — read one note.")
-            appendLine("create_note {\"title\":\"...\",\"content\":\"...\",\"folder\":\"optional\"} — write a new note.")
-            appendLine("append_note {\"path\":\"...\",\"content\":\"...\"} — add to an existing note.")
-            appendLine(
-                "web_search {\"query\":\"words\"} — search the web. " +
-                    if (webEnabled) "Available now." else "Unavailable: web is off, so answer without it."
-            )
+            appendLine(tools.instructions(webEnabled))
             appendLine()
             appendLine("Rules:")
             // The script rule is written in the language the model is asked to
