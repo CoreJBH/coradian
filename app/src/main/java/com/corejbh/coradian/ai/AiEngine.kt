@@ -223,13 +223,13 @@ class AiEngine(
         // thing that waits on a lookup, so it is refused at the tool and named
         // as unavailable in the prompt instead of being offered and timing out.
         val webAllowed = webAllowed(webEnabled, fast)
-        val tools = AgentTools(vault, webEnabled = { webAllowed })
         val turns = history.filter { it.role == "user" || it.role == "assistant" }
         // Read the vault before the model writes anything. A 2B model on a phone
         // does not reliably decide to call search_notes, and when it does not it
         // answers from nowhere; the search that fills this turn's context is the
         // same one the tool would run, so the note is already in front of it.
         val questions = turns.filter { it.role == "user" }.map { Attachment.split(it.content).question }
+        val tools = AgentTools(vault, webEnabled = { webAllowed }, question = questions.lastOrNull().orEmpty())
         // Both the snapshot and the ranked search walk every note on disk and
         // score it; on a phone with a few hundred notes that is tens of
         // milliseconds on the main thread, exactly while the answer is being
@@ -364,6 +364,12 @@ class AiEngine(
                     return@withContext
                 }
 
+                // The last round is for the answer. A tool run now would have nobody to read
+                // its result, and the user would be shown an empty answer.
+                if (round == MAX_TOOL_ROUNDS) {
+                    final = visibleText
+                    return@withContext
+                }
                 usedTools += call.name
                 onEvent(AiEvent.ToolStarted(call.name))
                 val toolResult = tools.execute(call)
@@ -383,7 +389,10 @@ class AiEngine(
                 val room = contextLimit(activeHandle, answerBudget) -
                     LlamaBridge.countTokens(activeHandle, PromptFit.render(conversation)) - TOOL_WRAPPING
                 conversation += format.result(
-                    PromptFit.shorten(toolResult.text, room.coerceIn(MIN_TOOL_RESULT, MAX_TOOL_RESULT)) {
+                    PromptFit.shorten(
+                        if (round == MAX_TOOL_ROUNDS - 1) toolResult.text + ANSWER_NOW else toolResult.text,
+                        room.coerceIn(MIN_TOOL_RESULT, MAX_TOOL_RESULT)
+                    ) {
                         LlamaBridge.countTokens(activeHandle, it)
                     }
                 )
@@ -534,6 +543,9 @@ class AiEngine(
          */
         const val FAST_MAX_NEW_TOKENS = 384
         const val MAX_TOOL_ROUNDS = 3
+
+        /** Under the last tool result a turn may have. */
+        const val ANSWER_NOW = "\n\nAnswer the question now, without calling another function."
 
         /**
          * Vault-context sizes tried, largest first: a page of notes, a shorter

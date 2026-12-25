@@ -21,6 +21,8 @@ import com.corejbh.coradian.data.NoteVault
 class AgentTools(
     private val vault: NoteVault,
     private val webEnabled: () -> Boolean,
+    /** What the user asked: it decides which part of a long note is read. */
+    private val question: String = "",
     private val webSearch: (String) -> List<WebSearch.Hit> = { WebSearch.search(it) }
 ) {
 
@@ -32,7 +34,18 @@ class AgentTools(
         val createdNote: String? = null
     )
 
-    fun execute(call: ToolCall): Result = try {
+    /** The calls already made for this question. */
+    private val made = HashSet<Pair<String, Map<String, String>>>()
+
+    /**
+     * Runs [call], once. A small model that is unsure asks for the same thing again and
+     * again until its rounds are used up; told so, it answers with what it has.
+     */
+    fun execute(call: ToolCall): Result =
+        if (made.add(call.name to call.arguments)) run(call)
+        else Result(call.name, "You already made this call, and the result is above. Answer the question now.", false)
+
+    private fun run(call: ToolCall): Result = try {
         when (call.name) {
             "search_notes" -> searchNotes(call.argument("query").orEmpty())
             "read_note" -> readNote(call.argument("path") ?: call.argument("title") ?: call.argument("name"))
@@ -76,9 +89,9 @@ class AgentTools(
             "No note named \"${reference.orEmpty()}\". Search first, then read by path.",
             false
         )
-        val body = note.content.take(MAX_NOTE_CHARS)
-        val suffix = if (note.content.length > body.length) "\n… (truncated)" else ""
-        return Result("read_note", "${note.path}\n---\n$body$suffix", true, openedNote = note.path)
+        // The parts about the question, not the first page: the answer may stand at the end.
+        val body = NotePassage.pick(note.content, question, MAX_NOTE_CHARS)
+        return Result("read_note", "${note.path}\n---\n$body", true, openedNote = note.path)
     }
 
     private fun createNote(title: String?, content: String, folder: String?): Result {
@@ -175,7 +188,7 @@ class AgentTools(
 
     companion object {
         const val MAX_SEARCH_HITS = 8
-        const val MAX_NOTE_CHARS = 6000
+        const val MAX_NOTE_CHARS = 2400
         const val MAX_WEB_HITS = 4
 
         /** Room for search words, not for a paragraph copied out of a note. */
