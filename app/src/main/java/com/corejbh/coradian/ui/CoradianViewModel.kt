@@ -10,6 +10,7 @@ import com.corejbh.coradian.ai.AiEngine
 import com.corejbh.coradian.ai.AiEvent
 import com.corejbh.coradian.ai.AiMessage
 import com.corejbh.coradian.ai.AnswerCost
+import com.corejbh.coradian.ai.Attachment
 import com.corejbh.coradian.ai.CpuProfile
 import com.corejbh.coradian.ai.HuggingFaceClient
 import com.corejbh.coradian.ai.LlamaBridge
@@ -17,7 +18,11 @@ import com.corejbh.coradian.ai.ModelCandidate
 import com.corejbh.coradian.ai.ModelCatalog
 import com.corejbh.coradian.ai.ModelRanker
 import com.corejbh.coradian.ai.ModelStore
+import com.corejbh.coradian.ai.PromptFit
 import com.corejbh.coradian.ai.RankedModel
+import com.corejbh.coradian.ai.Sampling
+import com.corejbh.coradian.ai.ThinkFilter
+import com.corejbh.coradian.ai.ThinkingMode
 import com.corejbh.coradian.ai.WhisperBridge
 import com.corejbh.coradian.data.AppLanguage
 import com.corejbh.coradian.data.Note
@@ -396,7 +401,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         val userEntry = ChatEntry(
             id = nextEntryId++,
             role = ChatRole.USER,
-            text = if (document == null) trimmed else "$trimmed\n\n---\n$document"
+            text = Attachment.join(trimmed, document)
         )
         val answerId = nextEntryId++
         val history = _state.value.chat
@@ -710,25 +715,35 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         val file = models.file(settings.llamaModel) ?: models.firstModel() ?: return null
         val handle = LlamaBridge.load(
             path = file.absolutePath,
-            contextSize = 2048,
+            contextSize = SUMMARY_CONTEXT,
             threads = CpuProfile.threadsNow(CpuProfile.THERMAL_NONE),
             cores = CpuProfile.mask(CpuProfile.fastCores),
             repack = CpuProfile.mayRepack(availableMemory(getApplication()), file.length())
         )
         if (handle == 0L) return null
         return try {
-            val prompt = LlamaBridge.formatChat(
-                handle,
-                listOf(
-                    "system" to "Summarise the transcript in at most four short lines, in the transcript's language. Facts only, no preamble.",
-                    "user" to transcript.take(6000)
+            // The same two steps a chat answer takes. Without the first a Qwen3.5 model
+            // spends the whole budget thinking, and without the second its thoughts were
+            // saved in the note as the summary.
+            val architecture = LlamaBridge.inspect(file.absolutePath)
+            val reasoning = ThinkingMode.reasons(architecture, file.name)
+            val room = SUMMARY_CONTEXT - SUMMARY_TOKENS - SUMMARY_PROMPT_TOKENS
+            val prompt = ThinkingMode.prepare(
+                LlamaBridge.formatChat(
+                    handle,
+                    listOf(
+                        "system" to "Summarise the transcript in at most four short lines, in the transcript's language. Facts only, no preamble.",
+                        "user" to PromptFit.shorten(transcript, room) { LlamaBridge.countTokens(handle, it) }
+                    ),
+                    addAssistant = true
                 ),
-                addAssistant = true
+                reasoning
             )
-            val out = LlamaBridge.generate(handle, prompt, 0, 220, 0.3f, 0.9f, object : LlamaBridge.TokenSink {
+            val sampling = Sampling.forModel(architecture).copy(temperature = 0.3f)
+            val out = LlamaBridge.generate(handle, prompt, 0, SUMMARY_TOKENS, sampling, object : LlamaBridge.TokenSink {
                 override fun onToken(piece: String): Boolean = true
             })
-            out.takeUnless { it.startsWith("\u0001") }?.trim()?.ifBlank { null }
+            out.takeUnless { it.startsWith("\u0001") }?.let { ThinkFilter.strip(it) }?.trim()?.ifBlank { null }
         } catch (_: Exception) {
             null
         } finally {
@@ -752,5 +767,10 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         const val MAX_ATTACHMENT_CHARS = 12_000
+
+        /** The window for a voice memo's summary, and what of it is not transcript. */
+        const val SUMMARY_CONTEXT = 4096
+        const val SUMMARY_TOKENS = 220
+        const val SUMMARY_PROMPT_TOKENS = 120
     }
 }

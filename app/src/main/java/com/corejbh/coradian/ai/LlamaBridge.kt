@@ -97,10 +97,13 @@ object LlamaBridge {
         prompt: String,
         settledMessages: Int,
         maxTokens: Int,
-        temperature: Float,
-        topP: Float,
+        sampling: Sampling,
         sink: TokenSink
-    ): String = nativeGenerate(handle, prompt, settledMessages, maxTokens, temperature, topP, sink)
+    ): String = nativeGenerate(
+        handle, prompt, settledMessages, maxTokens,
+        sampling.temperature, sampling.topP, sampling.topK,
+        sampling.repeatPenalty, sampling.presencePenalty, sink
+    )
 
     fun cancel(handle: Long) {
         if (handle != 0L) nativeCancel(handle)
@@ -159,6 +162,9 @@ object LlamaBridge {
         maxTokens: Int,
         temperature: Float,
         topP: Float,
+        topK: Int,
+        repeatPenalty: Float,
+        presencePenalty: Float,
         sink: TokenSink
     ): String
 }
@@ -222,7 +228,7 @@ object NativeLoader {
         }
     }
 
-    const val COARDIAN_ABI = 7
+    const val COARDIAN_ABI = 8
 
     private fun load(name: String): Boolean = try {
         System.loadLibrary(name)

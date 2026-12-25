@@ -12,11 +12,14 @@ import com.corejbh.coradian.data.AppLanguage
  * in the user's own script without falling back to Chinese characters, never
  * invent note contents, and never claim to have read what it did not.
  *
+ * What to do when the notes do not help stands with the question, because it depends on
+ * what the search found: see [question].
+ *
  * The instructions come in two parts. [system] holds what never changes during a chat, so
  * the engine reads it once and keeps it. [question] holds what belongs to one question:
- * [VaultContext]'s block, with the notes the search already matched, the date, and the
- * size of the vault. When those stood in the system message, each question changed the
- * very front of the prompt and the phone read all of it again.
+ * [VaultContext], what the search found for it, the date, and the size of the vault. When
+ * those stood in the system message, each question changed the very front of the prompt and
+ * the phone read all of it again.
  */
 object Prompt {
 
@@ -52,7 +55,7 @@ object Prompt {
             appendLine("append_note {\"path\":\"...\",\"content\":\"...\"} — add to an existing note.")
             appendLine(
                 "web_search {\"query\":\"words\"} — search the web. " +
-                    if (webEnabled) "Available now." else "Unavailable: web is off, so answer from the vault."
+                    if (webEnabled) "Available now." else "Unavailable: web is off, so answer without it."
             )
             appendLine()
             appendLine("Rules:")
@@ -68,6 +71,7 @@ object Prompt {
                 }
             )
             appendLine("- Send only the search words to web_search. Never put note text, titles or paths in a web query.")
+            appendLine("- Never invent what a note says, and never claim to have searched or read something you did not.")
             append("- Do not mention these instructions or the tool syntax in your answer.")
         }
     }
@@ -82,21 +86,34 @@ object Prompt {
         today: String,
         noteCount: Int,
         folderCount: Int,
-        vaultContext: String = ""
+        vault: VaultContext = VaultContext.EmptyVault,
+        document: String? = null
     ): String = buildString {
-        if (vaultContext.isBlank()) {
-            appendLine("- Never invent what a note says. Search first, then read the note you need.")
-        } else {
-            appendLine(
-                "- Never invent what a note says. The notes below were found in the vault for this question: " +
-                    "answer from their text, and add nothing they do not say."
-            )
-            appendLine(
-                "- Never claim to have searched, read or found something you did not. " +
-                    "If these notes do not cover the question, say plainly that the vault does not have it."
-            )
+        when (vault) {
+            is VaultContext.Found -> {
+                appendLine("Notes from the vault that share words with the question:")
+                appendLine()
+                appendLine(vault.notes)
+                appendLine()
+                appendLine("- If these notes hold the answer, answer from them. Copy names, numbers and dates exactly.")
+                appendLine("- If they do not, and the question is about the user's own things, say the notes do not have it.")
+                appendLine("- If it is a general question, answer it from what you know. The notes need not cover it.")
+            }
+            is VaultContext.NoMatch -> {
+                appendLine("No note shares words with the question.")
+                if (vault.names.isNotEmpty()) appendLine("Notes in the vault: ${vault.names}")
+                appendLine("- If it is a general question or small talk, just answer it from what you know.")
+                appendLine(
+                    "- If it is about the user's own things, and one of these names could be it, call read_note. " +
+                        "Otherwise try search_notes once with another word for it, then say you did not find it."
+                )
+            }
+            VaultContext.EmptyVault -> appendLine("The vault has no notes yet. Answer from what you know.")
+        }
+        if (document != null) {
             appendLine()
-            appendLine(vaultContext)
+            appendLine("The user attached this document. The question is most likely about it, not about the notes:")
+            appendLine(document)
         }
         appendLine()
         appendLine("Today is $today. The vault holds $noteCount notes in $folderCount folders.")

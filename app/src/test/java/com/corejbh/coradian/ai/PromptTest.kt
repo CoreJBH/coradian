@@ -11,8 +11,8 @@ class PromptTest {
     private fun system(language: AppLanguage, web: Boolean = true) =
         Prompt.system(language, webEnabled = web)
 
-    private fun question(context: String = "") =
-        Prompt.question("음속측정기 사용법좀", "2026-12-09", noteCount = 12, folderCount = 3, vaultContext = context)
+    private fun question(vault: VaultContext = VaultContext.EmptyVault, document: String? = null) =
+        Prompt.question("음속측정기 사용법좀", "2026-12-09", noteCount = 12, folderCount = 3, vault = vault, document = document)
 
     @Test
     fun `names all five tools`() {
@@ -85,22 +85,38 @@ class PromptTest {
 
     @Test
     fun `the page of notes travels with the question`() {
-        val prompt = question(
-            "A search of the vault already ran for this question.\n### 업무/음속측정기 사용법.md\n전원 버튼을 3초"
-        )
+        val prompt = question(VaultContext.Found("### 업무/음속측정기 사용법.md\n전원 버튼을 3초"))
         assertTrue(prompt.contains("업무/음속측정기 사용법.md"))
-        assertTrue(prompt.contains("전원 버튼을 3초"))
-        // With notes in hand the model is told not to claim a search it did not run.
-        assertTrue(prompt.contains("Never claim to have searched"))
+        assertTrue(prompt.contains("answer from them"))
+        // Shared words are not proof: a general question may still be answered.
+        assertTrue(prompt.contains("answer it from what you know"))
         // The notes come first and the question last.
         assertTrue(prompt.indexOf("전원 버튼을 3초") < prompt.indexOf(Prompt.QUESTION_HEADER))
         assertTrue(prompt.endsWith("음속측정기 사용법좀"))
     }
 
     @Test
-    fun `without a context it still says to search first`() {
-        val prompt = question()
-        assertTrue(prompt.contains("Search first, then read the note you need"))
-        assertFalse(prompt.contains("Never claim to have searched"))
+    fun `a question no note matched is not told that notes were found`() {
+        val prompt = question(VaultContext.NoMatch("메모/장보기.md, 메모/회의록.md"))
+        assertTrue(prompt.contains("No note shares words with the question"))
+        assertTrue(prompt.contains("answer it from what you know"))
+        assertTrue(prompt.contains("메모/장보기.md"))
+        assertFalse(prompt.contains("Notes from the vault that share words"))
+        assertTrue(prompt.endsWith("음속측정기 사용법좀"))
+    }
+
+    @Test
+    fun `an attached document stands apart from the notes and before the question`() {
+        val prompt = question(VaultContext.NoMatch(""), document = "[계약서.pdf]\n보증금 500만원")
+        assertTrue(prompt.contains("attached this document"))
+        assertTrue(prompt.indexOf("보증금 500만원") < prompt.indexOf(Prompt.QUESTION_HEADER))
+        assertTrue(prompt.endsWith("음속측정기 사용법좀"))
+        assertFalse(question().contains("attached this document"))
+    }
+
+    @Test
+    fun `the rules forbid making things up`() {
+        assertTrue(system(AppLanguage.EN).contains("Never invent what a note says"))
+        assertTrue(system(AppLanguage.EN).contains("never claim to have searched"))
     }
 }

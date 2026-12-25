@@ -59,6 +59,36 @@ object NoteSearch {
     )
 
     /**
+     * Words that ask instead of naming: `언제였지`, `얼마야`. No note is filed under them, so
+     * they are left out of the question's weight, whatever ending they carry. A search for
+     * nothing but `언제` still looks for it.
+     */
+    private val ASKING = listOf("언제", "얼마", "어디", "누구", "무슨", "왜")
+
+    private fun asks(word: String): Boolean =
+        ASKING.any { if (it.length == 1) word == it else word.startsWith(it) }
+
+    /**
+     * Words of a question that goes on from the one before: "그럼 그건 언제야?". Such a
+     * question may name nothing to search for.
+     */
+    private val GOING_ON = listOf(
+        "그럼", "그러면", "그건", "그거", "그게", "그걸", "그때", "거기", "그중", "그리고", "이건", "이거", "또",
+        "then", "that", "it", "those", "これ", "それ", "じゃあ", "その"
+    )
+
+    /** True when [question] leans on the question before it. */
+    fun goesOn(question: String): Boolean {
+        val words = question.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }
+        if (words.isEmpty() || words.size > MAX_GOING_ON_WORDS) return false
+        val pointing = words.map { word ->
+            GOING_ON.any { word == it || (it.length >= 2 && it[0] > '\u007f' && word.startsWith(it)) }
+        }
+        // "언제야?" on its own points at nothing and still needs the question before it.
+        return pointing.any { it } || words.all { asks(it) || it in FILLERS }
+    }
+
+    /**
      * Korean particles a word can end with, longest first so `에서` is taken
      * before `에`. A particle is only stripped when a stem of at least two
      * characters is left, so `회의` keeps its `의` instead of becoming `회`.
@@ -71,10 +101,11 @@ object NoteSearch {
 
     /** Splits [query] into terms and phrase candidates. */
     fun parse(query: String): Parsed {
-        val raw = query.lowercase()
+        val words = query.lowercase()
             .split(Regex("[^\\p{L}\\p{N}]+"))
             .filter { it.isNotEmpty() }
             .filter { it !in FILLERS }
+        val raw = words.filterNot { asks(it) }.ifEmpty { words }
         if (raw.isEmpty()) return Parsed(emptyList(), emptyList())
 
         val terms = raw.map { word ->
@@ -196,6 +227,9 @@ object NoteSearch {
      * unaffected — `회사 비밀번호` gives one covered word of six 0.33, no match.
      */
     const val MIN_COVERAGE = 0.4
+
+    /** A longer question than this says itself what it is about. */
+    const val MAX_GOING_ON_WORDS = 6
 
     /** At least this much of the query's bigrams must be in the note. */
     const val MIN_BIGRAM_RATIO = 0.6
