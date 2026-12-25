@@ -103,4 +103,31 @@ class ModelCatalogTest {
         assertTrue(label.contains("Q4_K_M"))
         assertTrue(label.contains("GB"))
     }
+
+    @Test
+    fun `three models to choose from, each its own download`() {
+        val choices = ModelCatalog.Choice.entries.map { it.candidate }
+        assertEquals(ModelCatalog.curated(), choices)
+        assertEquals(3, choices.map { it.repoId }.distinct().size)
+        assertEquals(listOf(2.0, 4.0, 4.0), choices.map { it.paramsBillions })
+        // The only packing of Bonsai that llama.cpp itself can run.
+        assertEquals("Q2_0", ModelCatalog.Choice.COMPRESSED.candidate.quant)
+    }
+
+    @Test
+    fun `packings of another engine are not offered`() {
+        val repo = ModelCatalog.Choice.COMPRESSED.candidate
+        listOf("B-PQ2_0.gguf", "B-PTQ1_0.gguf", "B-PQ2_0-MTP-Q8_0.gguf", "B-DFlash2-BF16.gguf").forEach {
+            assertNull(it, ModelCatalog.candidateFromFile(repo, it, 1))
+        }
+        assertNotNull(ModelCatalog.candidateFromFile(repo, "B-Q2_0.gguf", 1))
+    }
+
+    @Test
+    fun `a model has room when its file and the chat fit`() {
+        val gb = 1024L * 1024 * 1024
+        assertTrue(ModelCatalog.hasRoom(ModelCatalog.Choice.SMART.candidate, 4 * gb))
+        assertTrue(ModelCatalog.hasRoom(ModelCatalog.Choice.COMPRESSED.candidate, 2 * gb))
+        org.junit.Assert.assertFalse(ModelCatalog.hasRoom(ModelCatalog.Choice.SMART.candidate, 3 * gb))
+    }
 }

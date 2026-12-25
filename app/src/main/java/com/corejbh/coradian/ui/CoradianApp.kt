@@ -156,6 +156,8 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                         onToggleWeb = viewModel::setWebEnabled,
                         onOpenShop = { route = "models" },
                         onUnload = viewModel::unloadModel,
+                        onDownload = viewModel::downloadModel,
+                        onSelectModel = viewModel::selectModel,
                         onTranscribe = { voiceLauncher.launch(arrayOf("audio/*")) },
                         onSetWhisperLanguage = viewModel::setWhisperLanguage
                     )
