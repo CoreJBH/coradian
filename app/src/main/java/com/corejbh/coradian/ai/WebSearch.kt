@@ -10,8 +10,8 @@ import java.net.URLEncoder
  * The app never posts the query anywhere it needs an account for, sets no
  * cookie jar, and keeps no history: one request, the snippets that come back,
  * and nothing retained after the answer is written. Only the query text leaves
- * the device — never note contents, titles or paths — which is what the `Web`
- * toggle promises.
+ * the device. The model writes that text and is told to keep notes out of it, but
+ * it has read them, so this cannot be guaranteed; that is why `Web` starts off.
  */
 object WebSearch {
 

@@ -167,7 +167,21 @@ class AgentToolsTest {
     }
 
     @Test
-    fun `web_search never receives note text`() {
+    fun `web_search refuses a paragraph instead of search words`() {
+        var asked = 0
+        val tools = AgentTools(FakeVault(), webEnabled = { true }, webSearch = { asked++; emptyList() })
+        val result = tools.execute(ToolCall("web_search", mapOf("query" to "my private words ".repeat(20))))
+        assertFalse(result.ok)
+        assertEquals(0, asked)
+    }
+
+    @Test
+    fun `the web is off until the user turns it on`() {
+        assertFalse(com.corejbh.coradian.data.SettingsStore.WEB_ENABLED_DEFAULT)
+    }
+
+    @Test
+    fun `web_search sends the query as the model wrote it`() {
         var received: String? = null
         val tools = AgentTools(
             FakeVault(listOf(note("secret.md", "Secret", "my private words"))),
