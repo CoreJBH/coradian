@@ -2,6 +2,7 @@ package com.corejbh.coradian.data
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class NoteSearchTest {
@@ -118,5 +119,23 @@ class NoteSearchTest {
         // coverage of the specific ones has to carry it.
         val hits = NoteSearch.rank(vault, "혹시 그 음속측정기 사용법 알려줄래")
         assertEquals("음속측정기 사용법", hits.first().note.title)
+    }
+
+    @Test
+    fun `a question that points back is told from one that stands alone`() {
+        listOf("그럼 그건 언제야?", "그거 얼마야", "언제야?", "그럼 장소는?", "when is that?").forEach {
+            assertTrue(it, NoteSearch.goesOn(it))
+        }
+        listOf("회사 비밀번호좀", "제주 여행 언제야?", "비트코인이 뭐야", "왜곡 보정 방법", "", "milk and eggs").forEach {
+            assertFalse(it, NoteSearch.goesOn(it))
+        }
+    }
+
+    @Test
+    fun `the asking word does not count against the note`() {
+        assertEquals(1, NoteSearch.parse("치과 언제였지").terms.size)
+        // A search for that word alone still looks for it, and a word that only starts alike stays.
+        assertEquals(1, NoteSearch.parse("언제").terms.size)
+        assertEquals(1, NoteSearch.parse("왜곡").terms.size)
     }
 }

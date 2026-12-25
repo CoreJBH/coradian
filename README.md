@@ -64,6 +64,11 @@ A vault of plain Markdown files, plus a local agent that can read them.
   instruction, the vault excerpt shrinks to a short page, and the DuckDuckGo lookup is
   left out of the turn entirely. It takes no extra cores: until v1.1.13 it did, and that
   only made the phone hot. Off by default and saved with the other settings.
+* **The right part of the right note.** The app searches the vault before the model writes a
+  word, and shows it the parts of the notes that share words with the question, not their
+  first lines. When no note matches it says so, and the model may answer a general question
+  from what it knows. A follow-up such as "그럼 그건 언제야?" is looked up with the question
+  before it. An attached document is cut to what fits; the question never is.
 * **Five tools, no more.** `search_notes`, `read_note`, `create_note`, `append_note`,
   `web_search`. The first four touch only the vault; the fifth sends a search string to
   DuckDuckGo and nothing else, and only while `Web` is on, which it is not until you

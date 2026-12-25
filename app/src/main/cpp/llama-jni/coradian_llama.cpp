@@ -780,6 +780,8 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
                                                         jstring prompt, jint settled,
                                                         jint max_tokens,
                                                         jfloat temperature, jfloat top_p,
+                                                        jint top_k, jfloat repeat_penalty,
+                                                        jfloat presence_penalty,
                                                         jobject sink) {
     Session * session = as_session(handle);
     if (session == nullptr) return to_jstring(env, "");
@@ -885,11 +887,12 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
                 }
             } sampler_guard{chain};
             // Penalties come first: a small model that repeats a token drifts into
-            // Chinese characters and then loops on them. 256 tokens of history at
-            // 1.1 breaks the loop without flattening ordinary Korean vocabulary.
+            // Chinese characters and then loops on them. They look back 256 tokens; how
+            // hard they push is the model's own setting (Sampling.kt).
             llama_sampler_chain_add(chain, llama_sampler_init_penalties(
-                llama_vocab_n_tokens(session->vocab), 256, 1.1f, 0.0f, 0.0f));
-            llama_sampler_chain_add(chain, llama_sampler_init_top_k(40));
+                llama_vocab_n_tokens(session->vocab), 256,
+                repeat_penalty > 0.f ? repeat_penalty : 1.0f, 0.0f, presence_penalty));
+            llama_sampler_chain_add(chain, llama_sampler_init_top_k(top_k > 0 ? top_k : 40));
             llama_sampler_chain_add(chain, llama_sampler_init_top_p(top_p > 0.f ? top_p : 0.95f, 1));
             llama_sampler_chain_add(chain,
                 llama_sampler_init_temp(temperature > 0.f ? temperature : 0.7f));

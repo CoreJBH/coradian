@@ -4,123 +4,101 @@ import com.corejbh.coradian.data.Note
 import com.corejbh.coradian.data.NoteHit
 
 /**
- * What the vault knows about the question, written into the prompt before the
- * model writes a word.
+ * What the vault knows about the question, looked up before the model writes a word.
  *
- * v1.1.2 told the model only how many notes there were, so a 2B model answered
- * "회사 비밀번호좀" from its imagination — it never called `search_notes` and had
- * nothing to ground a sentence in. Here the search runs first, on the phone,
- * and its result travels with the question: the top few notes by path and
- * content, and the rest of the vault as a list of names the model can ask for
- * with `read_note`.
+ * A 2B model on a phone does not reliably decide to search, so the search runs first and
+ * its result travels with the question. The result is one of three things, and the model
+ * has to be told which: until v1.1.13 it was told "these notes were found for this
+ * question" also when none was, and then refused to say what a bitcoin is because the
+ * vault did not have it.
  *
- * The budget is in characters and small on purpose. `n_ctx` is 4096 and
- * [AiEngine.MAX_NEW_TOKENS] holds 1024 of it, so a page of notes plus the
- * chat template has to leave room for the answer. [AiEngine] measures the
- * prompt with the model's own tokenizer and shrinks [budgetChars] when it does
- * not fit, so these numbers are a starting point, not a promise.
+ * The budgets are in characters and small on purpose: each character is read by the phone
+ * before the answer starts.
  */
-object VaultContext {
+sealed interface VaultContext {
 
-    /** Characters of note text offered for one question when the context allows. */
-    const val DEFAULT_BUDGET = 3000
+    /** Notes that share words with the question, each cut to the part that does. */
+    data class Found(val notes: String) : VaultContext
 
-    /** Notes whose text is shown; the rest are only listed by path. */
-    const val MAX_NOTES = 3
+    /** Nothing matched. The names may still tell the model what a word search cannot. */
+    data class NoMatch(val names: String) : VaultContext
 
-    /** Paths listed as "also in the vault". */
-    const val MAX_TITLES = 30
+    /** There are no notes at all. */
+    data object EmptyVault : VaultContext
 
-    /**
-     * Below this score a hit is not evidence. It keeps a single shared word
-     * from dragging an unrelated note into the answer.
-     */
-    const val MIN_SCORE = 250.0
+    companion object {
 
-    /** One note's share of the budget never exceeds this. */
-    const val MAX_NOTE_CHARS = 1600
+        /** Characters of note text offered for one question. */
+        const val DEFAULT_BUDGET = 2400
 
-    /** A stub shorter than this is not worth showing at all. */
-    const val MIN_NOTE_CHARS = 160
+        /** Notes whose text is shown. */
+        const val MAX_NOTES = 3
 
-    /** Paths listed as a hint, at most this many characters of them. */
-    const val MAX_TITLE_CHARS = 900
+        /** Names listed when nothing matched. */
+        const val MAX_TITLES = 30
 
-    /**
-     * The block to append to [Prompt.system], or "" when there is nothing to
-     * say (an empty vault, or a query that matched nothing).
-     */
-    fun build(
-        hits: List<NoteHit>,
-        notes: List<Note>,
-        budgetChars: Int = DEFAULT_BUDGET
-    ): String {
-        if (budgetChars <= 0) return ""
-        val matched = hits
-            .filter { it.score >= MIN_SCORE }
-            .distinctBy { it.note.path }
-            .take(MAX_NOTES)
+        /**
+         * Below this score a hit is not evidence. It keeps a single shared word
+         * from dragging an unrelated note into the answer.
+         */
+        const val MIN_SCORE = 250.0
 
-        val shownPaths = matched.map { it.note.path }.toSet()
-        // The listing may not eat the budget the excerpts need: at most half of
-        // it, and never more than the cap that keeps a big vault compact.
-        val cap = minOf(MAX_TITLE_CHARS, budgetChars / 2)
-        val listing = pathList(notes.filter { it.path !in shownPaths }, cap)
+        /** One note's share of the budget never exceeds this. */
+        const val MAX_NOTE_CHARS = 1600
 
-        val header = "A search of the vault already ran for this question. " +
-            "These notes matched; their paths and contents follow.\n"
-        val excerptBudget = budgetChars - header.length - listing.length - 64
-        val perNote = if (matched.isEmpty()) 0 else minOf(MAX_NOTE_CHARS, excerptBudget / matched.size)
+        /** Less than this of a note is not worth showing; fewer notes are shown instead. */
+        const val MIN_NOTE_CHARS = 300
 
-        // A budget too small for a note's text is better spent on names: the
-        // model can then read one with `read_note` instead of being told that
-        // something matched and shown nothing.
-        if (matched.isEmpty() || perNote < MIN_NOTE_CHARS) {
-            return pathList(notes, cap)
-        }
+        /** Stands under the names when there was no room for the text. */
+        const val NAMES_ONLY = "(Too long to show here. Call read_note with one of these paths.)"
 
-        val body = buildString {
-            matched.forEach { hit ->
-                append("### ").append(hit.note.path).append('\n')
-                append(trim(hit.note.content, perNote)).append("\n\n")
+        /** Names listed as a hint, at most this many characters of them. */
+        const val MAX_TITLE_CHARS = 600
+
+        /** [query] is what [hits] were looked up with; it also decides which part is shown. */
+        fun build(
+            query: String,
+            hits: List<NoteHit>,
+            notes: List<Note>,
+            budgetChars: Int = DEFAULT_BUDGET
+        ): VaultContext {
+            if (notes.isEmpty()) return EmptyVault
+            val matched = evidence(hits)
+            if (matched.isEmpty()) return NoMatch(names(notes, minOf(MAX_TITLE_CHARS, budgetChars)))
+            if (budgetChars < MIN_NOTE_CHARS) {
+                // No room for text, but they did match: say which, and how to see them.
+                return Found(matched.take(MAX_NOTES).joinToString("\n") { "### ${it.note.path}" } + "\n" + NAMES_ONLY)
             }
-        }.trimEnd()
-
-        val parts = listOfNotNull(
-            header.trimEnd().takeIf { it.isNotEmpty() },
-            body.takeIf { it.isNotEmpty() },
-            listing.takeIf { it.isNotEmpty() }
-        )
-        return parts.joinToString("\n\n")
-    }
-
-    /**
-     * The rest of the vault as paths, in the order the repository lists them
-     * (newest first), capped so a large vault still leaves room for content.
-     */
-    private fun pathList(notes: List<Note>, cap: Int): String {
-        if (notes.isEmpty() || cap <= 0) return ""
-        val listed = ArrayList<String>()
-        var used = 0
-        for (note in notes) {
-            if (listed.size >= MAX_TITLES) break
-            if (used + note.path.length + 2 > cap) break
-            listed += note.path
-            used += note.path.length + 2
+            // The best notes, as many as can be shown in a useful length. What a short
+            // note leaves over goes to the ones after it.
+            val shown = matched.take(minOf(MAX_NOTES, maxOf(1, budgetChars / MIN_NOTE_CHARS)))
+            var left = budgetChars
+            val blocks = shown.mapIndexed { index, hit ->
+                val title = "### ${hit.note.path}\n"
+                val room = left / (shown.size - index) - title.length - 2
+                val block = title + NotePassage.pick(hit.note.content, query, minOf(MAX_NOTE_CHARS, room))
+                left -= block.length + 2
+                block
+            }
+            return Found(blocks.joinToString("\n\n"))
         }
-        if (listed.isEmpty()) return ""
-        val more = notes.size - listed.size
-        val tail = if (more > 0) " (and $more more)" else ""
-        return "Also in the vault$tail: " + listed.joinToString(", ")
-    }
 
-    /** [text] cut to [limit] characters on a line boundary, marked with an ellipsis. */
-    private fun trim(text: String, limit: Int): String {
-        if (limit <= 0) return ""
-        if (text.length <= limit) return text.trimEnd()
-        val cut = text.take(limit)
-        val boundary = cut.lastIndexOf('\n')
-        val kept = if (boundary >= limit / 2) cut.substring(0, boundary) else cut
-        return kept.trimEnd() + "\n… (truncated)"
+        /** The hits strong enough to show, best first. */
+        fun evidence(hits: List<NoteHit>): List<NoteHit> =
+            hits.filter { it.score >= MIN_SCORE }.distinctBy { it.note.path }
+
+        /** The newest notes by path, as many as [cap] characters hold. */
+        private fun names(notes: List<Note>, cap: Int): String {
+            val listed = ArrayList<String>()
+            var used = 0
+            for (note in notes) {
+                if (listed.size >= MAX_TITLES || used + note.path.length + 2 > cap) break
+                listed += note.path
+                used += note.path.length + 2
+            }
+            if (listed.isEmpty()) return ""
+            val more = notes.size - listed.size
+            return listed.joinToString(", ") + if (more > 0) " (and $more more)" else ""
+        }
     }
 }

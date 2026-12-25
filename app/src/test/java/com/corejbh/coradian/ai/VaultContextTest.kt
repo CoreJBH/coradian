@@ -23,71 +23,89 @@ class VaultContextTest {
 
     private val notes = listOf(speed, password, shopping, other)
 
+    private fun build(
+        query: String,
+        hits: List<NoteHit>,
+        vault: List<Note> = notes,
+        budget: Int = VaultContext.DEFAULT_BUDGET
+    ) = VaultContext.build(query, hits, vault, budget)
+
+    private fun found(context: VaultContext): String = (context as VaultContext.Found).notes
+
     @Test
     fun `the matched note arrives with its path and its text`() {
-        val context = VaultContext.build(listOf(NoteHit(speed, 1000.0)), notes)
-        assertTrue(context.contains("업무/음속측정기 사용법.md"))
-        assertTrue(context.contains("전원 버튼을 3초"))
-        assertTrue(context.contains("A search of the vault already ran"))
-        // The rest of the vault is still listed, minus the one shown above.
-        assertTrue(context.contains("메모/장보기.md"))
-        assertFalse(context.contains("### 메모/장보기.md"))
+        val text = found(build("음속측정기 사용법", listOf(NoteHit(speed, 1000.0))))
+        assertTrue(text.contains("### 업무/음속측정기 사용법.md"))
+        assertTrue(text.contains("전원 버튼을 3초"))
+        // The names of the other notes only cost reading time here.
+        assertFalse(text.contains("메모/장보기.md"))
     }
 
     @Test
     fun `a weak hit is not evidence`() {
-        val context = VaultContext.build(listOf(NoteHit(speed, VaultContext.MIN_SCORE - 1)), notes)
-        assertFalse(context.contains("전원 버튼을 3초"))
-        assertTrue(context.contains("메모/장보기.md"))
+        val context = build("측정", listOf(NoteHit(speed, VaultContext.MIN_SCORE - 1)))
+        assertTrue((context as VaultContext.NoMatch).names.contains("메모/장보기.md"))
     }
 
     @Test
-    fun `no hits in a full vault lists the notes only`() {
-        val context = VaultContext.build(emptyList(), notes)
-        assertTrue(context.isNotEmpty())
-        assertTrue(context.contains("메모/장보기.md"))
-        assertFalse(context.contains("already ran"))
+    fun `no hits is a no match and not an empty search result`() {
+        val context = build("비트코인이 뭐야", emptyList())
+        assertTrue((context as VaultContext.NoMatch).names.contains("업무/음속측정기 사용법.md"))
     }
 
     @Test
-    fun `an empty vault has nothing to say`() {
-        assertEquals("", VaultContext.build(emptyList(), emptyList()))
+    fun `an empty vault says so`() {
+        assertEquals(VaultContext.EmptyVault, build("장보기", emptyList(), vault = emptyList()))
     }
 
     @Test
-    fun `a zero budget injects nothing`() {
-        assertEquals("", VaultContext.build(listOf(NoteHit(speed, 1000.0)), notes, budgetChars = 0))
+    fun `without room for text a match is still a match`() {
+        val text = found(build("음속측정기", listOf(NoteHit(speed, 1000.0)), budget = 0))
+        assertTrue(text.contains("업무/음속측정기 사용법.md"))
+        assertTrue(text.contains("read_note"))
+        assertFalse(text.contains("전원 버튼을 3초"))
     }
 
     @Test
     fun `at most three notes are shown`() {
-        val hits = notes.map { NoteHit(it, 900.0) }
-        val context = VaultContext.build(hits, notes)
-        assertEquals(3, Regex("^### ", RegexOption.MULTILINE).findAll(context).count())
+        val text = found(build("메모", notes.map { NoteHit(it, 900.0) }))
+        assertEquals(3, Regex("^### ", RegexOption.MULTILINE).findAll(text).count())
     }
 
     @Test
-    fun `a small budget still fits`() {
-        listOf(300, 800, 1600).forEach { budget ->
-            val context = VaultContext.build(listOf(NoteHit(speed, 1000.0), NoteHit(password, 900.0)), notes, budget)
-            assertTrue("budget $budget produced ${context.length} chars", context.length <= budget)
-            assertTrue("budget $budget lost the path", context.contains("업무/음속측정기 사용법.md"))
+    fun `every budget is kept`() {
+        val long = (1..4).map { note("메모/긴 노트 $it.md", "긴 노트 $it", "예산은 백만원이다. ".repeat(400)) }
+        listOf(300, 600, 1200, 2400).forEach { budget ->
+            val text = found(build("예산", long.map { NoteHit(it, 900.0) }, vault = long, budget = budget))
+            assertTrue("budget $budget produced ${text.length} chars", text.length <= budget)
+            assertTrue("budget $budget lost the best note", text.contains("메모/긴 노트 1.md"))
         }
     }
 
     @Test
-    fun `a long note is truncated with a marker`() {
-        val long = note("메모/긴 노트.md", "긴 노트", "가".repeat(5000))
-        val context = VaultContext.build(listOf(NoteHit(long, 1000.0)), listOf(long), budgetChars = 1000)
-        assertTrue(context.contains("truncated"))
-        assertTrue(context.length <= 1000)
+    fun `what a short note leaves over goes to the next one`() {
+        val long = note("메모/긴 노트.md", "긴 노트", "예산은 백만원이다. ".repeat(400))
+        val alone = found(build("예산", listOf(NoteHit(shopping, 900.0), NoteHit(long, 800.0)), budget = 1200))
+        assertTrue("only ${alone.length} of 1200 used", alone.length > 900)
+    }
+
+    @Test
+    fun `an answer at the end of long minutes is shown`() {
+        val minutes = note(
+            "업무/주간회의.md", "주간회의",
+            (1..40).joinToString("\n\n") { "$it 번 안건은 담당자가 진행 상황을 공유하고 다음 주에 다시 보기로 했다." } +
+                "\n\n## 결정\n\n마케팅 예산은 320만원으로 확정했다."
+        )
+        val text = found(build("마케팅 예산 얼마로 확정했어?", listOf(NoteHit(minutes, 500.0)), vault = listOf(minutes), budget = 600))
+        assertTrue(text, text.contains("320만원"))
+        assertTrue(text, text.contains("## 결정"))
     }
 
     @Test
     fun `the listing is capped`() {
         val many = (1..80).map { note("메모/노트 $it.md", "노트 $it") }
-        val context = VaultContext.build(emptyList(), many)
-        assertTrue(context.length <= VaultContext.MAX_TITLE_CHARS + 40)
-        assertTrue(context.contains("and"))
+        val names = (build("없는 말", emptyList(), vault = many) as VaultContext.NoMatch).names
+        assertTrue(names.length <= VaultContext.MAX_TITLE_CHARS + 40)
+        assertTrue(names.contains("more)"))
     }
 }

@@ -10,7 +10,7 @@
  */
 #include <jni.h>
 
-#define CORADIAN_ENGINE_ABI 7
+#define CORADIAN_ENGINE_ABI 8
 
 JNIEXPORT jint JNICALL
 Java_com_corejbh_coradian_ai_NativeAbi_nativeAbiVersion(JNIEnv * env, jobject) {

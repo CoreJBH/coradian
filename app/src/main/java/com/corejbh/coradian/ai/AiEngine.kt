@@ -5,7 +5,9 @@ import android.content.Context
 import android.os.Build
 import android.os.PowerManager
 import com.corejbh.coradian.data.AppLanguage
+import com.corejbh.coradian.data.Note
 import com.corejbh.coradian.data.NoteHit
+import com.corejbh.coradian.data.NoteSearch
 import com.corejbh.coradian.data.SettingsStore
 import com.corejbh.coradian.data.VaultRepository
 import com.corejbh.coradian.data.VaultSnapshot
@@ -227,15 +229,14 @@ class AiEngine(
         // does not reliably decide to call search_notes, and when it does not it
         // answers from nowhere; the search that fills this turn's context is the
         // same one the tool would run, so the note is already in front of it.
-        val question = turns.lastOrNull { it.role == "user" }?.content.orEmpty()
+        val questions = turns.filter { it.role == "user" }.map { Attachment.split(it.content).question }
         // Both the snapshot and the ranked search walk every note on disk and
         // score it; on a phone with a few hundred notes that is tens of
         // milliseconds on the main thread, exactly while the answer is being
         // asked for. They are pure reads, so they run on the default pool.
-        val (snapshot, hits) = withContext(Dispatchers.Default) {
+        val (snapshot, lookup) = withContext(Dispatchers.Default) {
             val snapshot = vault.snapshot()
-            snapshot to if (question.isBlank()) emptyList()
-            else vault.rankedSearch(question, snapshot.notes, limit = 12)
+            snapshot to search(questions, snapshot.notes)
         }
         val built = buildConversation(
             handle = activeHandle,
@@ -244,8 +245,9 @@ class AiEngine(
             webEnabled = webAllowed,
             fast = fast,
             turns = turns,
-            hits = hits
+            lookup = lookup
         )
+        val sampling = Sampling.forModel(inspectedArch)
         val conversation = built.toMutableList()
         // The question as the model gets it, with the notes in front of it. Everything
         // before it will stand in the next prompt unchanged; it will not, because the
@@ -315,7 +317,7 @@ class AiEngine(
 
                 val result = LlamaBridge.generate(
                     activeHandle, prompt, asked?.let { fitted.indexOf(it) }?.coerceAtLeast(0) ?: 0,
-                    answerBudget, TEMPERATURE, TOP_P, sink
+                    answerBudget, sampling, sink
                 )
                 LlamaBridge.lastCost(activeHandle)?.let { round -> cost = cost?.plus(round) ?: round }
                 val tail = gate.push(think.flush()) + gate.flush()
@@ -383,7 +385,7 @@ class AiEngine(
                     LlamaBridge.countTokens(activeHandle, PromptFit.render(conversation)) - TOOL_WRAPPING
                 conversation += AiMessage(
                     "tool",
-                    PromptFit.shorten(toolResult.text, maxOf(room, MIN_TOOL_RESULT)) {
+                    PromptFit.shorten(toolResult.text, room.coerceIn(MIN_TOOL_RESULT, MAX_TOOL_RESULT)) {
                         LlamaBridge.countTokens(activeHandle, it)
                     }
                 )
@@ -404,9 +406,8 @@ class AiEngine(
      * The vault context is the one part that grows with the answer's budget, so
      * it is the part that gives way: sizes from a page of notes down to none are
      * tried with the model's own tokenizer, and the largest that leaves room for
-     * the answer and a tool result wins. A 4096-token window with 1024 reserved
-     * for the reply cannot hold a page of notes and a chat at once, and in `Fast`
-     * mode the same window keeps only 384 for the reply and a lighter page.
+     * the answer and a tool result wins. A long chat with an attached document can
+     * fill the window even so, and `Fast` mode starts from a lighter page.
      */
     private fun buildConversation(
         handle: Long,
@@ -415,7 +416,7 @@ class AiEngine(
         webEnabled: Boolean,
         fast: Boolean,
         turns: List<AiMessage>,
-        hits: List<NoteHit>
+        lookup: Lookup
     ): List<AiMessage> {
         val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         val room = contextLimit(handle, tokenBudget(fast)) - toolReserve(fast)
@@ -424,13 +425,21 @@ class AiEngine(
         var smallest = emptyList<AiMessage>()
         for (budget in contextBudgets(fast)) {
             val withNotes = turns.mapIndexed { index, turn ->
-                if (index != newest) turn else turn.copy(
+                val parts = Attachment.split(turn.content)
+                val document = parts.document?.let { text ->
+                    PromptFit.shorten(text, if (index == newest) documentTokens(fast) else OLD_DOCUMENT_TOKENS) {
+                        LlamaBridge.countTokens(handle, it)
+                    }
+                }
+                if (index != newest) turn.copy(content = Attachment.join(parts.question, document))
+                else turn.copy(
                     content = Prompt.question(
-                        question = turn.content,
+                        question = parts.question,
                         today = today,
                         noteCount = snapshot.notes.size,
                         folderCount = snapshot.folders.size,
-                        vaultContext = VaultContext.build(hits, snapshot.notes, budget)
+                        vault = VaultContext.build(lookup.query, lookup.hits, snapshot.notes, budget),
+                        document = document
                     )
                 )
             }
@@ -447,6 +456,24 @@ class AiEngine(
         return smallest
     }
 
+    /**
+     * The notes for the newest of [questions].
+     *
+     * "그럼 그건 언제야?" names nothing, so a question that goes on from the one before is
+     * looked up with that one's words when its own find nothing.
+     */
+    private fun search(questions: List<String>, notes: List<Note>): Lookup {
+        val question = questions.lastOrNull().orEmpty()
+        if (question.isBlank()) return Lookup(question, emptyList())
+        val own = Lookup(question, vault.rankedSearch(question, notes, limit = SEARCH_LIMIT))
+        if (VaultContext.evidence(own.hits).isNotEmpty() || !NoteSearch.goesOn(question)) return own
+        val before = questions.dropLast(1).lastOrNull { it.isNotBlank() && !NoteSearch.goesOn(it) } ?: return own
+        return Lookup("$before $question", vault.rankedSearch(before, notes, limit = SEARCH_LIMIT))
+    }
+
+    /** What the search found, and the words that say which part of a note to show. */
+    private class Lookup(val query: String, val hits: List<NoteHit>)
+
     private fun contextLimit(handle: Long, reservedTokens: Int = MAX_NEW_TOKENS): Int =
         (LlamaBridge.contextSize(handle) - reservedTokens - 16).coerceAtLeast(512)
 
@@ -461,13 +488,35 @@ class AiEngine(
     ) { LlamaBridge.countTokens(handle, it) }
 
     companion object {
-        const val CONTEXT_SIZE = 4096
+        /**
+         * The window. For Qwen3.5-2B the second 4096 tokens cost about 48 MB, because only
+         * a quarter of its layers keep a cache. They are room for a chat to go on in, not a
+         * reason to read more: the budgets below stay what they were.
+         */
+        const val CONTEXT_SIZE = 8192
+
+        /** Hits the search hands over; at most [VaultContext.MAX_NOTES] are shown. */
+        const val SEARCH_LIMIT = 12
+
+        /** Tokens of an attached document that are read, for the question it came with. */
+        const val DOCUMENT_TOKENS = 3500
+
+        /** The same in `Fast` mode, where a long read is what was asked not to happen. */
+        const val FAST_DOCUMENT_TOKENS = 1500
+
+        fun documentTokens(fast: Boolean): Int = if (fast) FAST_DOCUMENT_TOKENS else DOCUMENT_TOKENS
+
+        /** Tokens of it that stay in the chat for the questions after. */
+        const val OLD_DOCUMENT_TOKENS = 1200
 
         /** Written pieces between two looks at the phone's temperature: about a second. */
         const val THERMAL_CHECK_EVERY = 16
 
         /** A tool result is never cut below this many tokens. */
         const val MIN_TOOL_RESULT = 200
+
+        /** Nor longer than this: a note is read by the phone before it can answer. */
+        const val MAX_TOOL_RESULT = 1500
 
         /** Tokens the chat template puts around a tool result, with some to spare. */
         const val TOOL_WRAPPING = 32
@@ -486,8 +535,6 @@ class AiEngine(
          */
         const val FAST_MAX_NEW_TOKENS = 384
         const val MAX_TOOL_ROUNDS = 3
-        const val TEMPERATURE = 0.6f
-        const val TOP_P = 0.95f
 
         /**
          * Vault-context sizes tried, largest first: a page of notes, a shorter
@@ -495,8 +542,8 @@ class AiEngine(
          */
         val CONTEXT_BUDGETS = intArrayOf(
             VaultContext.DEFAULT_BUDGET,
-            1600,
-            800,
+            1200,
+            600,
             0
         )
 
