@@ -117,6 +117,38 @@ class AgentToolsTest {
     }
 
     @Test
+    fun `append_note finds a note by its title, file name or link`() {
+        for (name in listOf("Alpha", "alpha", "2026-a", "2026-a.md", "[[Alpha]]", "Work/2026-a")) {
+            val vault = FakeVault(listOf(note("Work/2026-a.md", "Alpha", "first")))
+            val result = tools(vault).execute(ToolCall("append_note", mapOf("title" to name, "content" to "second")))
+            assertTrue(name, result.ok)
+            assertTrue(name, vault.notes.first().content.contains("second"))
+        }
+    }
+
+    @Test
+    fun `append_note never writes to a note that only mentions the name`() {
+        val vault = FakeVault(listOf(note("diary.md", "Diary", "bought milk, shopping took an hour")))
+        val result = tools(vault).execute(
+            ToolCall("append_note", mapOf("title" to "Shopping", "content" to "- eggs"))
+        )
+        assertFalse(result.ok)
+        assertEquals(0, vault.saved)
+        assertTrue(result.text.contains("Nothing was written"))
+    }
+
+    @Test
+    fun `append_note asks for the path when two notes share a name`() {
+        val vault = FakeVault(listOf(note("Work/Plan.md", "Plan", "a"), note("Home/Plan.md", "Plan", "b")))
+        val result = tools(vault).execute(
+            ToolCall("append_note", mapOf("title" to "Plan", "content" to "c"))
+        )
+        assertFalse(result.ok)
+        assertEquals(0, vault.saved)
+        assertTrue(result.text.contains("Work/Plan.md") && result.text.contains("Home/Plan.md"))
+    }
+
+    @Test
     fun `web_search refuses while the toggle is off`() {
         val result = tools(FakeVault(), web = false)
             .execute(ToolCall("web_search", mapOf("query" to "bitcoin")))
