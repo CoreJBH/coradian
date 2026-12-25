@@ -65,8 +65,9 @@ object CpuProfile {
     /**
      * How many threads a turn may use.
      *
-     * Reading a prompt is arithmetic and gains from each core. Writing waits for memory
-     * most of the time: the fourth core adds heat and hardly any words. One core always
+     * Reading a prompt is arithmetic and gains from each fast core, and since the rules
+     * and the chat are kept it is short: a cool phone reads with all of them. Writing
+     * waits for memory most of the time: the fourth core adds heat and hardly any words. One core always
      * stays with the screen. When Android reports that the phone is getting hot
      * ([thermalStatus], 0 none to 6 shutdown), both numbers go down before the system
      * takes the clock away itself.
@@ -76,6 +77,7 @@ object CpuProfile {
         val (read, write) = when {
             thermalStatus >= THERMAL_SEVERE -> 2 to 2
             thermalStatus >= THERMAL_MODERATE -> 3 to 2
+            thermalStatus >= THERMAL_LIGHT -> READ_THREADS_WARM to WRITE_THREADS_MAX
             else -> READ_THREADS_MAX to WRITE_THREADS_MAX
         }
         return ThreadPlan(
@@ -115,11 +117,13 @@ object CpuProfile {
     }
 
     const val MIN_THREADS = 2
-    const val READ_THREADS_MAX = 4
+    const val READ_THREADS_MAX = 6
+    const val READ_THREADS_WARM = 4
     const val WRITE_THREADS_MAX = 3
     const val SLOW_CORE_SHARE = 0.7
 
     const val THERMAL_NONE = 0
+    const val THERMAL_LIGHT = 1
     const val THERMAL_MODERATE = 2
     const val THERMAL_SEVERE = 3
 

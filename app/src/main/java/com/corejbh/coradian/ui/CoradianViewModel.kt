@@ -10,6 +10,7 @@ import com.corejbh.coradian.ai.AiEngine
 import com.corejbh.coradian.ai.AiEvent
 import com.corejbh.coradian.ai.AiMessage
 import com.corejbh.coradian.ai.AnswerCost
+import com.corejbh.coradian.ai.AnswerTiming
 import com.corejbh.coradian.ai.Attachment
 import com.corejbh.coradian.ai.CpuProfile
 import com.corejbh.coradian.ai.HuggingFaceClient
@@ -18,6 +19,7 @@ import com.corejbh.coradian.ai.ModelCandidate
 import com.corejbh.coradian.ai.ModelCatalog
 import com.corejbh.coradian.ai.ModelRanker
 import com.corejbh.coradian.ai.ModelStore
+import com.corejbh.coradian.ai.Preload
 import com.corejbh.coradian.ai.PromptFit
 import com.corejbh.coradian.ai.RankedModel
 import com.corejbh.coradian.ai.Sampling
@@ -33,6 +35,7 @@ import com.corejbh.coradian.graph.LinkIndex
 import com.corejbh.coradian.voice.AudioDecoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -57,6 +60,7 @@ data class ChatEntry(
     val elapsedMillis: Long? = null,
     /** What the answer cost the engine, for the line under it. */
     val cost: AnswerCost? = null,
+    val timing: AnswerTiming? = null,
     val failed: Boolean = false
 )
 
@@ -139,6 +143,15 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
 
     private var nextEntryId = 1L
     private var answerJob: Job? = null
+
+    /** Makes the model ready ahead of a question; at most one at a time. */
+    private var prepareJob: Job? = null
+
+    /** Frees the model some time after the app was left. */
+    private var leavingJob: Job? = null
+
+    /** Unloaded by hand: it stays that way until a question or another choice needs it. */
+    private var heldBack = false
     private var attachmentText: String? = null
     private var attachmentName: String? = null
 
@@ -307,6 +320,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         settings.language = language
         settings.languageChosen = true
         _state.update { it.copy(language = language) }
+        prepareModel()
     }
 
     fun setAiEnabled(enabled: Boolean) {
@@ -317,12 +331,66 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
             // the main thread.
             viewModelScope.launch(Dispatchers.IO) { engine.unload() }
             _state.update { it.copy(modelName = null, status = AiStatus.IDLE, activeTool = null) }
+        } else {
+            heldBack = false
+            _state.update { it.copy(modelName = settings.llamaModel) }
+            prepareModel()
+        }
+    }
+
+    // ------------------------------------------------------------------ readiness
+
+    /** The chat is on the screen, so a question is likely. */
+    fun chatShown() = prepareModel()
+
+    fun appShown() {
+        leavingJob?.cancel()
+        leavingJob = null
+    }
+
+    /**
+     * The app was left. The model stays for a while, in case the person comes right back,
+     * and goes at once when the phone runs short of memory ([memoryIsShort]).
+     */
+    fun appHidden() {
+        leavingJob?.cancel()
+        leavingJob = viewModelScope.launch {
+            do delay(Preload.KEEP_AFTER_LEAVING_MILLIS) while (_state.value.assistantBusy)
+            withContext(Dispatchers.IO) { engine.unload() }
+        }
+    }
+
+    /** Android asks for memory back while the app is out of sight. */
+    fun memoryIsShort() {
+        if (leavingJob == null || _state.value.assistantBusy) return
+        viewModelScope.launch(Dispatchers.IO) { engine.unload() }
+    }
+
+    /**
+     * Loads the model and has it read the rules, ahead of the question ([AiEngine.prepare]).
+     *
+     * Also called when the rules have changed, as with `Fast`: what is being read then is
+     * stopped, because nobody will need it. A question that is being answered is left
+     * alone; it reads the new rules at the next one.
+     */
+    private fun prepareModel() {
+        val now = _state.value
+        if (!now.aiEnabled || now.assistantBusy || now.voice.running || heldBack) return
+        prepareJob?.cancel()
+        engine.stopPreparing()
+        prepareJob = viewModelScope.launch {
+            // Two taps in a row, or the first frames of the app, come before this.
+            delay(PREPARE_DELAY_MILLIS)
+            val state = _state.value
+            if (!state.aiEnabled || state.assistantBusy || state.voice.running) return@launch
+            engine.prepare(state.language, state.webEnabled, state.fastMode)
         }
     }
 
     fun setWebEnabled(enabled: Boolean) {
         settings.webEnabled = enabled
         _state.update { it.copy(webEnabled = enabled) }
+        prepareModel()
     }
 
     /**
@@ -339,6 +407,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
                 message = if (enabled) it.strings.fastOn else it.strings.fastOff
             )
         }
+        prepareModel()
     }
 
     fun message(text: String?) {
@@ -352,7 +421,8 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
     // ------------------------------------------------------------------ chat
 
     fun newChat() {
-        engine.cancel()
+        // Only an answer is stopped. What is being made ready serves the new chat too.
+        if (_state.value.assistantBusy) engine.cancel()
         answerJob?.cancel()
         attachmentText = null
         attachmentName = null
@@ -390,6 +460,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         val trimmed = text.trim()
         if (trimmed.isEmpty() || _state.value.assistantBusy) return
         if (!_state.value.aiEnabled) return
+        heldBack = false
         val language = _state.value.language
         val webEnabled = _state.value.webEnabled
         val fast = _state.value.fastMode
@@ -438,6 +509,9 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             }
+            AiEvent.Reading -> _state.update {
+                it.copy(status = AiStatus.THINKING, modelName = engine.loadedModelName() ?: it.modelName)
+            }
             is AiEvent.Token -> {
                 updateEntry(answerId) { entry -> entry.copy(text = entry.text + event.text, failed = false) }
                 _state.update { it.copy(status = AiStatus.STREAMING) }
@@ -485,7 +559,8 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
                         streaming = false,
                         thinking = false,
                         elapsedMillis = event.elapsedMillis,
-                        cost = event.cost
+                        cost = event.cost,
+                        timing = event.timing
                     )
                 }
                 _state.update {
@@ -623,12 +698,16 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         } else {
             if (engine.loadedModelName() != name) engine.unload()
             settings.llamaModel = name
+            heldBack = false
         }
         refreshInstalledModels()
         _state.update { it.copy(modelName = settings.llamaModel) }
+        prepareModel()
     }
 
     fun unloadModel() {
+        heldBack = true
+        prepareJob?.cancel()
         viewModelScope.launch(Dispatchers.IO) { engine.unload() }
         _state.update { it.copy(modelName = null, message = it.strings.unloaded) }
     }
@@ -648,6 +727,10 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         _state.update { it.copy(voice = VoiceState(running = true, stage = VoiceState.Stage.DECODING)) }
+        // Transcribing loads a model of its own, and the summary loads this one with a
+        // smaller window. Together with the chat's that would be too much.
+        prepareJob?.cancel()
+        if (!_state.value.assistantBusy) viewModelScope.launch(Dispatchers.IO) { engine.unload() }
         viewModelScope.launch {
             val decoded = withContext(Dispatchers.IO) { audio.decode(uri) }
             if (decoded == null || decoded.samples.isEmpty()) {
@@ -685,6 +768,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
             refresh()
+            prepareModel()
         }
     }
 
@@ -770,6 +854,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         const val MAX_ATTACHMENT_CHARS = 12_000
+        const val PREPARE_DELAY_MILLIS = 250L
 
         /** The window for a voice memo's summary, and what of it is not transcript. */
         const val SUMMARY_CONTEXT = 4096

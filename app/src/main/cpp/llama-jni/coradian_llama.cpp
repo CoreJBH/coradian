@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -426,6 +427,123 @@ size_t rewind_to_shared(Session * session, const std::vector<llama_token> & next
     return plan.keep;
 }
 
+enum class Reading { DONE, CANCELLED, FAILED };
+
+/**
+ * Reads what the context does not hold yet of `tokens`, and saves the state after the
+ * rules and after the history on the way; 0 or a place already passed for neither.
+ */
+Reading read_rest(Session * session, std::vector<llama_token> & tokens, size_t rules_end, size_t history_end) {
+    const std::vector<size_t> marks = {rules_end, history_end};
+    const size_t n_batch = llama_n_batch(session->ctx);
+    while (session->read.size() < tokens.size()) {
+        if (session->cancel.load()) return Reading::CANCELLED;
+        apply_threads(session);
+        const size_t offset = session->read.size();
+        const size_t stop = coradian::prefix::next_stop(offset, tokens.size(), n_batch, marks);
+        llama_batch batch = llama_batch_get_one(tokens.data() + offset, static_cast<int32_t>(stop - offset));
+        // Until it returns, the context is neither here nor there.
+        session->intact = false;
+        if (llama_decode(session->ctx, batch) != 0) {
+            // A cancelled decode returns non-zero too, and is no failure.
+            return session->cancel.load() ? Reading::CANCELLED : Reading::FAILED;
+        }
+        session->intact = true;
+        session->read.insert(session->read.end(), tokens.begin() + static_cast<std::ptrdiff_t>(offset),
+                             tokens.begin() + static_cast<std::ptrdiff_t>(stop));
+        if (stop == rules_end) save_checkpoint(session, Checkpoint::Kind::RULES);
+        if (stop == history_end && history_end != rules_end) {
+            save_checkpoint(session, Checkpoint::Kind::HISTORY);
+        }
+    }
+    return Reading::DONE;
+}
+
+/** What opens a saved state. The file is this app's own and is read by the build that wrote it. */
+struct StateHeader {
+    uint64_t magic;
+    uint64_t tokens;
+    uint64_t bytes;
+    uint64_t sum;
+};
+constexpr uint64_t STATE_MAGIC = 0x3153454c55524f43ull;  // "CORULES1"
+
+/** A sum that a file cut short or damaged does not match. Not a protection against anyone. */
+uint64_t sum_of(const void * data, size_t size, uint64_t sum = 0xcbf29ce484222325ull) {
+    const auto * bytes = static_cast<const uint8_t *>(data);
+    for (size_t i = 0; i < size; i += sizeof(uint64_t)) {
+        uint64_t word = 0;
+        std::memcpy(&word, bytes + i, std::min(sizeof(word), size - i));
+        sum = (sum ^ word) * 0x100000001b3ull;
+        sum ^= sum >> 32;
+    }
+    return sum;
+}
+
+struct FileCloser {
+    void operator()(std::FILE * file) const { std::fclose(file); }
+};
+using File = std::unique_ptr<std::FILE, FileCloser>;
+
+/**
+ * Puts the context where it was after reading `tokens`, from a file written then.
+ *
+ * The engine's own reader ends the whole app over a file that was cut short, so nothing
+ * reaches it before the length, the sum and the words have been checked here.
+ */
+bool recall(Session * session, const std::vector<llama_token> & tokens, const std::string & path) {
+    if (path.empty()) return false;
+    const File file(std::fopen(path.c_str(), "rb"));
+    if (file == nullptr) return false;
+    const auto refuse = [&]() {
+        forget(session);
+        unlink(path.c_str());
+        return false;
+    };
+    StateHeader header{};
+    if (std::fread(&header, sizeof(header), 1, file.get()) != 1 || header.magic != STATE_MAGIC ||
+        header.tokens != tokens.size()) return refuse();
+    std::vector<llama_token> held(tokens.size());
+    if (std::fread(held.data(), sizeof(llama_token), held.size(), file.get()) != held.size() ||
+        held != tokens) return refuse();
+    const long start = std::ftell(file.get());
+    if (start < 0 || std::fseek(file.get(), 0, SEEK_END) != 0) return refuse();
+    const long end = std::ftell(file.get());
+    if (end <= start || static_cast<uint64_t>(end - start) != header.bytes ||
+        std::fseek(file.get(), start, SEEK_SET) != 0) return refuse();
+    std::vector<uint8_t> state(static_cast<size_t>(header.bytes));
+    if (std::fread(state.data(), 1, state.size(), file.get()) != state.size() ||
+        sum_of(state.data(), state.size()) != header.sum) return refuse();
+
+    forget(session);
+    if (llama_state_seq_set_data(session->ctx, state.data(), state.size(), 0) != state.size() ||
+        llama_memory_seq_pos_max(llama_get_memory(session->ctx), 0) !=
+            static_cast<llama_pos>(tokens.size()) - 1) return refuse();
+    session->read = tokens;
+    session->intact = true;
+    save_checkpoint(session, Checkpoint::Kind::RULES);
+    return true;
+}
+
+/** Writes the state after `tokens` beside `path` and moves it there whole, or not at all. */
+void remember(Session * session, const std::vector<llama_token> & tokens, const std::string & path) {
+    if (path.empty()) return;
+    std::vector<uint8_t> state(llama_state_seq_get_size(session->ctx, 0));
+    if (state.empty() || llama_state_seq_get_data(session->ctx, state.data(), state.size(), 0) != state.size()) return;
+    const StateHeader header{STATE_MAGIC, tokens.size(), state.size(), sum_of(state.data(), state.size())};
+    const std::string draft = path + ".part";
+    bool whole = false;
+    {
+        File file(std::fopen(draft.c_str(), "wb"));
+        if (file == nullptr) return;
+        whole = std::fwrite(&header, sizeof(header), 1, file.get()) == 1 &&
+            std::fwrite(tokens.data(), sizeof(llama_token), tokens.size(), file.get()) == tokens.size() &&
+            std::fwrite(state.data(), 1, state.size(), file.get()) == state.size() &&
+            std::fflush(file.get()) == 0;
+    }
+    if (!whole || std::rename(draft.c_str(), path.c_str()) != 0) unlink(draft.c_str());
+}
+
 /**
  * Asked by the engine between the steps of a decode, so a cancel also stops a
  * long prompt in the middle: a 512-token batch takes many seconds on a phone,
@@ -527,6 +645,9 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeLoad(JNIEnv * env, jobject, jstri
     llama_model * model = nullptr;
     llama_context * ctx = nullptr;
     try {
+        // The threads that lay out the weights are started from here and stay where this
+        // one is, so it goes to the fast cores for the time of the load.
+        const OnFastCores while_loading(static_cast<uint64_t>(cores));
         install_log_callback();
         llama_backend_init();
         clear_problem();
@@ -764,6 +885,51 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeFormatChat(JNIEnv * env, jobject,
 }
 
 /**
+ * Reads the rules that open every prompt, before there is a question.
+ *
+ * `state` is where the result is kept between two starts of the app; "" for nowhere.
+ * Returns 0 when it was stopped or failed, 1 when they stood in the context already, 2 when
+ * they came from the file, and 3 when they were read.
+ */
+JNIEXPORT jint JNICALL
+Java_com_corejbh_coradian_ai_LlamaBridge_nativeWarm(JNIEnv * env, jobject, jlong handle,
+                                                    jstring rules, jstring state) {
+    Session * session = as_session(handle);
+    if (session == nullptr) return 0;
+    bool expected = false;
+    if (!session->busy.compare_exchange_strong(expected, true)) return 0;
+    session->cancel.store(false);
+    struct BusyGuard {
+        Session * session;
+        ~BusyGuard() { session->busy.store(false); }
+    } busy_guard{session};
+
+    try {
+        std::vector<llama_token> tokens;
+        if (!tokenize(session->vocab, to_string(env, rules), tokens) || tokens.empty()) return 0;
+        if (static_cast<int32_t>(tokens.size()) >= session->n_ctx - 16) return 0;
+        if (session->intact && session->read.size() >= tokens.size() &&
+            std::equal(tokens.begin(), tokens.end(), session->read.begin())) return 1;
+
+        const OnFastCores while_reading(session->cores);
+        llama_synchronize(session->ctx);
+        const std::string path = to_string(env, state);
+        session->checkpoints.clear();
+        if (recall(session, tokens, path)) return 2;
+        forget(session);
+        if (read_rest(session, tokens, tokens.size(), 0) != Reading::DONE) return 0;
+        remember(session, tokens, path);
+        return 3;
+    } catch (const std::exception & e) {
+        note_problem(std::string("native warm failed: ") + e.what());
+    } catch (...) {
+        note_problem("native warm failed: unknown native error");
+    }
+    session->intact = false;
+    return 0;
+}
+
+/**
  * Runs one generation over `prompt` (already formatted) and streams pieces into
  * `sink.onToken(String)`. Returns the whole generated text.
  *
@@ -845,33 +1011,9 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
         const size_t rules_end = coradian::prefix::message_start(tokens, tokens.front(), 1);
         const size_t history_end = settled > 0
             ? coradian::prefix::message_start(tokens, tokens.front(), static_cast<size_t>(settled)) : 0;
-        const std::vector<size_t> marks = {rules_end, history_end};
-
-        const size_t n_batch = llama_n_batch(session->ctx);
-        while (session->read.size() < tokens.size()) {
-            if (session->cancel.load()) break;
-            apply_threads(session);
-            const size_t offset = session->read.size();
-            const size_t stop = coradian::prefix::next_stop(offset, tokens.size(), n_batch, marks);
-            llama_batch batch = llama_batch_get_one(tokens.data() + offset, static_cast<int32_t>(stop - offset));
-            // Until it returns, the context is neither here nor there.
-            session->intact = false;
-            if (llama_decode(session->ctx, batch) != 0) {
-                // A cancelled decode returns non-zero too, and is no failure.
-                if (session->cancel.load()) return to_jstring(env, "");
-                error = "DECODE_FAILED";
-                break;
-            }
-            session->intact = true;
-            session->read.insert(session->read.end(), tokens.begin() + static_cast<std::ptrdiff_t>(offset),
-                                 tokens.begin() + static_cast<std::ptrdiff_t>(stop));
-            if (stop == rules_end) save_checkpoint(session, Checkpoint::Kind::RULES);
-            if (stop == history_end && history_end != rules_end) {
-                save_checkpoint(session, Checkpoint::Kind::HISTORY);
-            }
-        }
-        // Stopped before the prompt was read: there is nothing to sample from.
-        if (error.empty() && session->read.size() < tokens.size()) return to_jstring(env, "");
+        const Reading reading = read_rest(session, tokens, rules_end, history_end);
+        if (reading == Reading::CANCELLED) return to_jstring(env, "");
+        if (reading == Reading::FAILED) error = "DECODE_FAILED";
         if (error.empty()) save_checkpoint(session, Checkpoint::Kind::PROMPT);
         session->read_micros.store(now_micros() - read_started);
 

@@ -238,6 +238,7 @@ private fun ModelChoiceRow(
         ModelCatalog.Choice.QUICK -> strings.modelQuick to strings.modelQuickDetail
         ModelCatalog.Choice.COMPRESSED -> strings.modelPacked to strings.modelPackedDetail
         ModelCatalog.Choice.SMART -> strings.modelSmart to strings.modelSmartDetail
+        ModelCatalog.Choice.TINY -> strings.modelTiny to strings.modelTinyDetail
     }
     Row(
         Modifier

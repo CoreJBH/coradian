@@ -1,6 +1,7 @@
 package com.corejbh.coradian.ui
 
 import com.corejbh.coradian.data.AppLanguage
+import com.corejbh.coradian.ai.AnswerTiming
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -92,5 +93,17 @@ class StringsTest {
         assertEquals(AppLanguage.EN, AppLanguage.forDevice("en_US"))
         assertEquals(AppLanguage.EN, AppLanguage.forDevice("de_DE"))
         assertEquals(AppLanguage.EN, AppLanguage.from("unknown"))
+    }
+
+    @Test
+    fun `the wait is told in its parts`() {
+        val ko = LocalizedStrings.of(AppLanguage.KO)
+        assertEquals("미리 불러오기 3.2초 · 첫 글자 0.8초", ko.answerTiming(AnswerTiming(3210, true, 812)))
+        assertEquals("불러오기 3.2초 · 첫 글자 4.0초", ko.answerTiming(AnswerTiming(3210, false, 4012)))
+        assertEquals("첫 글자 0.8초", ko.answerTiming(AnswerTiming(null, true, 812)))
+        assertEquals(null, ko.answerTiming(AnswerTiming(null, false, null)))
+        AppLanguage.entries.forEach {
+            assertEquals(2, LocalizedStrings.of(it).answerTiming(AnswerTiming(1000, true, 1000))!!.split(" · ").size)
+        }
     }
 }

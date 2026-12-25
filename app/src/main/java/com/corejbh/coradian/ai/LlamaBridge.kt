@@ -1,13 +1,14 @@
 package com.corejbh.coradian.ai
 
+import java.io.File
+
 /**
  * The llama.cpp engine, as seen from Kotlin.
  *
  * A handle is one loaded model plus one context. Loading is expensive (seconds
- * and the model's full size in RAM), so nothing here loads on its own: the app
- * calls [nativeLoad] the first time a question is asked and [nativeFree] when
- * the user turns AI off or picks another model. Between those two moments this
- * object holds no memory at all.
+ * and the model's full size in RAM), so nothing here loads on its own: [AiEngine]
+ * decides when to call [load] and [free], and [Preload] whether that may be before
+ * there is a question.
  *
  * Generation runs on a background thread and streams pieces back through
  * [TokenSink]. Returning `false` from [TokenSink.onToken] stops the loop on the
@@ -86,6 +87,19 @@ object LlamaBridge {
         )
 
     /**
+     * Reads the [rules] that open every prompt, so that a question finds them read.
+     *
+     * [state] is the file they are kept in between two starts of the app. Reading them
+     * takes seconds, and putting them back takes a moment.
+     */
+    fun warm(handle: Long, rules: String, state: File?): Warmth =
+        if (handle == 0L || rules.isEmpty()) Warmth.FAILED
+        else Warmth.entries.getOrElse(nativeWarm(handle, rules, state?.absolutePath.orEmpty())) { Warmth.FAILED }
+
+    /** How the rules came to stand in the context; the order is the engine's. */
+    enum class Warmth { FAILED, STANDING, RESTORED, READ }
+
+    /**
      * Writes an answer to [prompt].
      *
      * The engine keeps what it has read. A prompt that begins like the last one is read
@@ -157,6 +171,7 @@ object LlamaBridge {
         contents: Array<String>,
         addAssistant: Boolean
     ): String
+    private external fun nativeWarm(handle: Long, rules: String, state: String): Int
     private external fun nativeGenerate(
         handle: Long,
         prompt: String,
@@ -197,6 +212,19 @@ data class AnswerCost(
 }
 
 /**
+ * What the person waited for, on the clock and not in the engine.
+ *
+ * [loadMillis] is there on the first answer after a load only, and [loadedAhead] says that
+ * the load was over, or under way, before the question came.
+ */
+data class AnswerTiming(
+    val loadMillis: Long?,
+    val loadedAhead: Boolean,
+    /** From the question to the first word on the screen, a load in between included. */
+    val firstWordMillis: Long?
+)
+
+/**
  * Loads the native libraries once, and remembers whether each one is there.
  *
  * A device whose ABI is not arm64-v8a, or a build where the native step was
@@ -231,7 +259,7 @@ object NativeLoader {
         }
     }
 
-    const val COARDIAN_ABI = 9
+    const val COARDIAN_ABI = 10
 
     private fun load(name: String): Boolean = try {
         System.loadLibrary(name)

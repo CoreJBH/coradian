@@ -1,5 +1,8 @@
 package com.corejbh.coradian.ui
 
+import android.app.ActivityManager
+import android.content.ComponentCallbacks2
+import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -15,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -26,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.corejbh.coradian.ui.components.MessageBanner
@@ -73,6 +78,33 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
     // opens the keyboard through the field's own show request.
     val keyboard = LocalSoftwareKeyboardController.current
     LaunchedEffect(Unit) { keyboard?.hide() }
+
+    // The model is made ready while the chat is on the screen, and goes a while after the
+    // app was left, or sooner when Android runs short of memory.
+    LifecycleStartEffect(Unit) {
+        viewModel.appShown()
+        onStopOrDispose { viewModel.appHidden() }
+    }
+    LifecycleStartEffect(route) {
+        if (route == "home") viewModel.chatShown()
+        onStopOrDispose { }
+    }
+    DisposableEffect(Unit) {
+        val memory = object : ComponentCallbacks2 {
+            override fun onTrimMemory(level: Int) {
+                val info = ActivityManager.MemoryInfo()
+                context.getSystemService(ActivityManager::class.java)?.getMemoryInfo(info)
+                if (info.lowMemory) viewModel.memoryIsShort()
+            }
+
+            override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+            @Deprecated("Deprecated in Java")
+            override fun onLowMemory() = viewModel.memoryIsShort()
+        }
+        context.registerComponentCallbacks(memory)
+        onDispose { context.unregisterComponentCallbacks(memory) }
+    }
 
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.importFrom(uri)

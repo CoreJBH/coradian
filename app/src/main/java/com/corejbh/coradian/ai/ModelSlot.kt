@@ -33,7 +33,11 @@ internal class ModelSlot(
     @Volatile
     private var releaseAsked = false
 
-    /** True from [interrupt] or [release] until the next turn starts. */
+    /** How often a stop was asked for; a turn that was waiting then has been stopped too. */
+    @Volatile
+    private var stops = 0
+
+    /** True from [interrupt] or [release] until the next turn that was asked for later. */
     @Volatile
     var interrupted = false
         private set
@@ -46,15 +50,19 @@ internal class ModelSlot(
         get() = synchronized(handleLock) { if (releaseAsked) null else path }
 
     /** Runs one turn, alone, and frees the model after it when that was asked for. */
-    suspend fun <T> turn(block: suspend () -> T): T = try {
-        lock.withLock {
-            interrupted = false
-            // Asked for before this turn began: the old model goes first.
-            if (releaseAsked) offMain { freeIfAsked() }
-            block()
+    suspend fun <T> turn(block: suspend () -> T): T {
+        val asked = stops
+        return try {
+            lock.withLock {
+                // Stopped while it waited for the turn before it, like one that is running.
+                interrupted = stops != asked
+                // Asked for before this turn began: the old model goes first.
+                if (releaseAsked) offMain { freeIfAsked() }
+                block()
+            }
+        } finally {
+            if (releaseAsked) offMain { settle() }
         }
-    } finally {
-        if (releaseAsked) offMain { settle() }
     }
 
     /** Runs [block] on the loaded handle, or not at all while a turn is running. */
@@ -84,7 +92,10 @@ internal class ModelSlot(
     /** Stops the running turn, if there is one. */
     fun interrupt() {
         interrupted = true
-        synchronized(handleLock) { if (current != 0L) cancel(current) }
+        synchronized(handleLock) {
+            stops++
+            if (current != 0L) cancel(current)
+        }
     }
 
     /** Frees the model now, or as soon as the turn that is using it has stopped. */

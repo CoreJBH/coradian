@@ -76,6 +76,26 @@ class ModelSlotTest {
     }
 
     @Test
+    fun `a stop reaches the turn that is still waiting, and not the one after`() = runBlocking {
+        val running = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val ahead = async(Dispatchers.Default) {
+            slot.turn {
+                slot.fill(7, "/m/a.gguf")
+                running.complete(Unit)
+                finish.await()
+            }
+        }
+        running.await()
+        val question = async(Dispatchers.Unconfined) { slot.turn { slot.interrupted } }
+        slot.interrupt()
+        finish.complete(Unit)
+        ahead.await()
+        assertTrue(question.await())
+        assertFalse(slot.turn { slot.interrupted })
+    }
+
+    @Test
     fun `filling a slot twice does not leak the first model`() = runBlocking {
         slot.turn {
             slot.fill(7, "/m/a.gguf")

@@ -11,8 +11,13 @@
 
 #include "arch-fallback.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <system_error>
+#include <thread>
+#include <vector>
 #include <cassert>
 #include <cstdio>  // for GGML_ASSERT
 
@@ -3882,15 +3887,27 @@ static int repack_q2_0_to_q2_0_4_bl(struct ggml_tensor * t, const void * GGML_RE
 
     for (int64_t b = 0; b < nrow; b += 4, src += 4 * nblocks) {
         for (int64_t x = 0; x < nblocks; x++) {
+            // In: byte b holds weights 4b..4b+3. Two bytes make a group of eight, so each
+            // byte is written four times, shifted to its weight and masked, and the four
+            // groups are laid over one another.
+            static const uint8_t spread[16] = { 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3 };
+            static const int8_t  down[16]   = { 0, -2, -4, -6, 0, -2, -4, -6, 0, -2, -4, -6, 0, -2, -4, -6 };
+            const uint8x16_t lo    = vld1q_u8(spread);
+            const uint8x16_t hi    = vaddq_u8(lo, vdupq_n_u8(4));
+            const int8x16_t  shift = vld1q_s8(down);
+            const uint8x16_t mask  = vdupq_n_u8(3);
             block_q2_0x4 out;
-            memset(out.qs, 0, sizeof(out.qs));
             for (int row = 0; row < 4; row++) {
                 const block_q2_0 & in = src[x + row * nblocks];
                 out.d[row] = in.d;
-                for (int j = 0; j < QK2_0; j++) {
-                    const uint8_t q    = (in.qs[j / 4] >> (2 * (j % 4))) & 3;
-                    const int     part = 2 * (j / 32) + row / 2;
-                    out.qs[16 * part + 8 * (row % 2) + j % 8] |= q << (2 * ((j % 32) / 8));
+                for (int half = 0; half < 2; half++) {
+                    const uint8x16_t raw = vcombine_u8(vld1_u8(in.qs + 8 * half), vdup_n_u8(0));
+                    const uint8x16_t g01 = vandq_u8(vshlq_u8(vqtbl1q_u8(raw, lo), shift), mask);
+                    const uint8x16_t g23 = vandq_u8(vshlq_u8(vqtbl1q_u8(raw, hi), shift), mask);
+                    // Groups 0 and 2 stay in the low half, 1 and 3 in the high one.
+                    const uint8x16_t both = vorrq_u8(g01, vshlq_n_u8(g23, 4));
+                    const uint8x8_t  done = vorr_u8(vget_low_u8(both), vshl_n_u8(vget_high_u8(both), 2));
+                    vst1_u8(out.qs + 16 * (2 * half + row / 2) + 8 * (row % 2), done);
                 }
             }
             *dst++ = out;
@@ -5337,6 +5354,39 @@ static void ggml_backend_cpu_repack_buffer_set_tensor(ggml_backend_buffer_t buff
     GGML_ASSERT(size == ggml_nbytes(tensor));
 
     auto tensor_traits = (ggml::cpu::repack::tensor_traits_base *) tensor->extra;
+
+    // Coradian: a big tensor is laid out by several threads, each with rows of its own. On
+    // a phone this copy, and reading the file under it, is most of the time a model takes
+    // to load. 64 rows are a multiple of every interleaving here.
+    const int64_t nrow   = tensor->ne[1];
+    const int64_t groups = nrow / 64;
+    const int     nth    = size < (1u << 20) || tensor->ne[2] != 1 || tensor->ne[3] != 1 ? 1 :
+        (int) std::min<int64_t>({ 4, (int64_t) std::max(1u, std::thread::hardware_concurrency()), groups });
+    if (nth > 1) {
+        std::atomic<int> failed{0};
+        auto part = [&](int ith) {
+            const int64_t first = groups * ith / nth * 64;
+            const int64_t last  = ith == nth - 1 ? nrow : groups * (ith + 1) / nth * 64;
+            const size_t  row   = size / nrow;
+            ggml_tensor   rows  = *tensor;
+            rows.ne[1] = last - first;
+            rows.data  = (char *) tensor->data + first * row;
+            if (tensor_traits->repack(&rows, (const char *) data + first * row, (last - first) * row) != 0) failed++;
+        };
+        std::vector<std::thread> others;
+        int started = 1;
+        try {
+            for (; started < nth; started++) others.emplace_back(part, started);
+        } catch (const std::system_error &) {
+            // No more threads to be had: the rest is done here.
+        }
+        part(0);
+        for (int ith = started; ith < nth; ith++) part(ith);
+        for (auto & other : others) other.join();
+        GGML_ASSERT(failed == 0);
+        return;
+    }
+
     auto OK            = tensor_traits->repack(tensor, data, size);
 
     GGML_ASSERT(OK == 0);

@@ -48,8 +48,12 @@ class ModelStore(private val context: Context) {
         return if (file.isFile) file else null
     }
 
-    /** First `.gguf` on disk, used when the saved choice no longer exists. */
-    fun firstModel(): File? = files().firstOrNull { it.name.endsWith(".gguf", true) }
+    /**
+     * First `.gguf` on disk, used when the saved choice no longer exists. A model that is
+     * there for comparison only is taken when there is nothing else.
+     */
+    fun firstModel(): File? = files().filter { it.name.endsWith(".gguf", true) }
+        .minByOrNull { if (ModelCatalog.forComparison(it.name)) 1 else 0 }
 
     /** First `.bin` on disk, the whisper models' format. */
     fun firstWhisperModel(): File? = files().firstOrNull { it.name.endsWith(".bin", true) }
