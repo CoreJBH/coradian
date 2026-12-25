@@ -23,6 +23,9 @@ sealed interface VaultContext {
     /** Nothing matched. The names may still tell the model what a word search cannot. */
     data class NoMatch(val names: String) : VaultContext
 
+    /** A greeting or a thank-you: the notes have nothing to do with it. */
+    data object SmallTalk : VaultContext
+
     /** There are no notes at all. */
     data object EmptyVault : VaultContext
 
@@ -55,16 +58,20 @@ sealed interface VaultContext {
         /** Names listed as a hint, at most this many characters of them. */
         const val MAX_TITLE_CHARS = 600
 
-        /** [query] is what [hits] were looked up with; it also decides which part is shown. */
+        /**
+         * [query] is what [hits] were looked up with; it also decides which part is shown.
+         * [written] says when a note was last changed, for "what did I write yesterday".
+         */
         fun build(
             query: String,
             hits: List<NoteHit>,
             notes: List<Note>,
-            budgetChars: Int = DEFAULT_BUDGET
+            budgetChars: Int = DEFAULT_BUDGET,
+            written: (Note) -> String = { "" }
         ): VaultContext {
             if (notes.isEmpty()) return EmptyVault
             val matched = evidence(hits)
-            if (matched.isEmpty()) return NoMatch(names(notes, minOf(MAX_TITLE_CHARS, budgetChars)))
+            if (matched.isEmpty()) return NoMatch(names(notes, minOf(MAX_TITLE_CHARS, budgetChars), written))
             if (budgetChars < MIN_NOTE_CHARS) {
                 // No room for text, but they did match: say which, and how to see them.
                 return Found(matched.take(MAX_NOTES).joinToString("\n") { "### ${it.note.path}" } + "\n" + NAMES_ONLY)
@@ -87,14 +94,15 @@ sealed interface VaultContext {
         fun evidence(hits: List<NoteHit>): List<NoteHit> =
             hits.filter { it.score >= MIN_SCORE }.distinctBy { it.note.path }
 
-        /** The newest notes by path, as many as [cap] characters hold. */
-        private fun names(notes: List<Note>, cap: Int): String {
+        /** The newest notes by path and by when they were [written], as many as [cap] characters hold. */
+        private fun names(notes: List<Note>, cap: Int, written: (Note) -> String): String {
             val listed = ArrayList<String>()
             var used = 0
-            for (note in notes) {
-                if (listed.size >= MAX_TITLES || used + note.path.length + 2 > cap) break
-                listed += note.path
-                used += note.path.length + 2
+            for (note in notes.sortedByDescending { it.modifiedAt }) {
+                val name = note.path + written(note).let { if (it.isEmpty()) "" else " ($it)" }
+                if (listed.size >= MAX_TITLES || used + name.length + 2 > cap) break
+                listed += name
+                used += name.length + 2
             }
             if (listed.isEmpty()) return ""
             val more = notes.size - listed.size

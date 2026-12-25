@@ -14,9 +14,8 @@ import com.corejbh.coradian.data.VaultSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.time.LocalDateTime
+import java.time.ZoneId
 
 /** What the UI is told while an answer is being produced. */
 sealed interface AiEvent {
@@ -426,7 +425,12 @@ class AiEngine(
         turns: List<AiMessage>,
         lookup: Lookup
     ): List<AiMessage> {
-        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val now = LocalDateTime.now()
+        val today = now.toLocalDate()
+        val zone = ZoneId.systemDefault()
+        val asked = turns.lastOrNull { it.role == "user" }?.let { Attachment.split(it.content) }
+        val time = listOf(Clock.line(now), Clock.calendar(asked?.question.orEmpty(), today)).filter { it.isNotEmpty() }.joinToString("\n")
+        val smallTalk = asked != null && asked.document == null && NoteSearch.smallTalk(asked.question)
         val room = contextLimit(handle, tokenBudget(fast)) - toolReserve(fast)
         val system = AiMessage("system", Prompt.system(language, webEnabled, fast, format))
         val newest = turns.indexOfLast { it.role == "user" }
@@ -443,10 +447,13 @@ class AiEngine(
                 else turn.copy(
                     content = Prompt.question(
                         question = parts.question,
-                        today = today,
+                        now = time,
                         noteCount = snapshot.notes.size,
                         folderCount = snapshot.folders.size,
-                        vault = VaultContext.build(lookup.query, lookup.hits, snapshot.notes, budget),
+                        vault = if (smallTalk) VaultContext.SmallTalk
+                        else VaultContext.build(lookup.query, lookup.hits, snapshot.notes, budget) {
+                            Clock.ago(it.modifiedAt, today, zone)
+                        },
                         document = document
                     )
                 )

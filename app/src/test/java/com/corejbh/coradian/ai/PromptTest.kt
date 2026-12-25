@@ -12,7 +12,7 @@ class PromptTest {
         Prompt.system(language, webEnabled = web)
 
     private fun question(vault: VaultContext = VaultContext.EmptyVault, document: String? = null) =
-        Prompt.question("음속측정기 사용법좀", "2026-12-09", noteCount = 12, folderCount = 3, vault = vault, document = document)
+        Prompt.question("음속측정기 사용법좀", "It is now 2026-12-09 (Wednesday), 09:05.", noteCount = 12, folderCount = 3, vault = vault, document = document)
 
     @Test
     fun `names all five tools`() {
@@ -112,6 +112,14 @@ class PromptTest {
         assertTrue(prompt.indexOf("보증금 500만원") < prompt.indexOf(Prompt.QUESTION_HEADER))
         assertTrue(prompt.endsWith("음속측정기 사용법좀"))
         assertFalse(question().contains("attached this document"))
+    }
+
+    @Test
+    fun `small talk is not answered with a list of notes`() {
+        val prompt = question(VaultContext.SmallTalk)
+        assertTrue(prompt.contains("small talk"))
+        assertFalse(prompt.contains("vault"))
+        assertTrue(prompt.endsWith("음속측정기 사용법좀"))
     }
 
     @Test

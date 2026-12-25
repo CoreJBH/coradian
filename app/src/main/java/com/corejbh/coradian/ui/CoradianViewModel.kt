@@ -477,8 +477,11 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
             is AiEvent.Done -> {
                 val emptyAnswer = _state.value.strings.emptyAnswer
                 updateEntry(answerId) {
+                    val answer = it.text.trim().ifEmpty { event.text.trim() }
                     it.copy(
-                        text = it.text.trim().ifEmpty { event.text.trim() }.ifEmpty { emptyAnswer },
+                        text = answer.ifEmpty { emptyAnswer },
+                        // The app's own words must not come back to the model as its answer.
+                        failed = answer.isEmpty(),
                         streaming = false,
                         thinking = false,
                         elapsedMillis = event.elapsedMillis,

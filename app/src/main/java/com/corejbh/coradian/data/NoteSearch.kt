@@ -1,5 +1,7 @@
 package com.corejbh.coradian.data
 
+import kotlin.math.ln
+
 /** A note and the score that put it where it is in a search result. */
 data class NoteHit(val note: Note, val score: Double)
 
@@ -65,8 +67,37 @@ object NoteSearch {
      */
     private val ASKING = listOf("언제", "얼마", "어디", "누구", "무슨", "왜")
 
+    /**
+     * Words about notes and about writing them: `지난주에 적은 내용 뭐였지`. They say that a
+     * note is meant and not which one, so like [ASKING] they do not count.
+     */
+    private val ABOUT_NOTES = listOf(
+        "내용", "노트", "메모", "적은", "적었", "적어둔", "써둔", "썼", "뭐였", "뭐라고", "뭐가", "뭐더라", "뭐라",
+        "정리해", "요약해", "말해", "설명해", "있었", "있어", "있나", "했었"
+    )
+
+    /** Greetings and thanks. There is nothing in them to look up. */
+    private val SMALL_TALK = listOf(
+        "안녕", "반가", "고마", "감사", "땡큐", "굿모닝", "굿나잇", "ㅎㅇ", "ㅇㅋ", "ㅋ", "ㅎ", "ㅠ", "심심해",
+        "こんにちは", "おはよう", "こんばんは", "ありがとう", "おやすみ"
+    )
+
+    /** The same, for words too short to know by their beginning: `하이` is not `하이킹`. */
+    private val SMALL_TALK_WHOLE = setOf(
+        "하이", "잘자", "잘가", "수고", "수고해", "미안", "미안해", "오키", "알겠어", "그래", "응", "네", "넵", "좋아", "좋아요",
+        "hi", "hello", "hey", "thanks", "thank", "you", "bye", "ok", "okay", "はい", "うん"
+    )
+
+    /** True when [message] is only a greeting, a thank-you or a nod. */
+    fun smallTalk(message: String): Boolean {
+        val words = message.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }
+        return words.size <= 3 && words.isNotEmpty() && words.all { word ->
+            word in SMALL_TALK_WHOLE || SMALL_TALK.any { word.startsWith(it) }
+        }
+    }
+
     private fun asks(word: String): Boolean =
-        ASKING.any { if (it.length == 1) word == it else word.startsWith(it) }
+        (ASKING + ABOUT_NOTES).any { if (it.length == 1) word == it else word.startsWith(it) }
 
     /**
      * Words of a question that goes on from the one before: "그럼 그건 언제야?". Such a
@@ -74,7 +105,8 @@ object NoteSearch {
      */
     private val GOING_ON = listOf(
         "그럼", "그러면", "그건", "그거", "그게", "그걸", "그때", "거기", "그중", "그리고", "이건", "이거", "또",
-        "then", "that", "it", "those", "これ", "それ", "じゃあ", "その"
+        "그래서", "더", "자세히", "계속", "이어서", "방금", "아까", "다시", "나머지",
+        "then", "that", "it", "those", "more", "again", "continue", "これ", "それ", "じゃあ", "その"
     )
 
     /** True when [question] leans on the question before it. */
@@ -130,7 +162,31 @@ object NoteSearch {
      * [query]'s score against [note]: 0 when the note does not match.
      * Higher is a better match; see the class comment for the three routes.
      */
-    fun score(note: Note, parsed: Parsed): Double {
+    fun score(note: Note, parsed: Parsed): Double = score(note, parsed, emptyMap())
+
+    /**
+     * How much one term says about where to look, from how many of [notes] have it.
+     *
+     * A name that stands in one note says everything. `오늘` stands in many and says little.
+     * A word that no note has, like most of a chatty question, is not held against the
+     * notes that have the rest: it counts for a quarter.
+     */
+    private fun rarity(notes: List<String>, parsed: Parsed): Map<Term, Double> = parsed.terms.associateWith { term ->
+        val holding = notes.count { text -> term.variants.any { text.contains(it) } || stemIn(term, text) }
+        val most = ln(1.0 + notes.size)
+        if (holding == 0) most / 4 else ln(1.0 + notes.size.toDouble() / holding)
+    }
+
+    /** `통화한` and `통화했다` part after the stem: its first two syllables, for a longer word. */
+    private fun stemIn(term: Term, text: String): Boolean {
+        val stem = term.variants.minByOrNull { it.length }.orEmpty()
+        return stem.length >= 3 && stem[0] > '\u007f' && text.contains(stem.take(2))
+    }
+
+    private fun squashed(note: Note): String =
+        squash(note.title) + squash(note.path.removeSuffix(".md").removeSuffix(".MD")) + squash(note.content)
+
+    private fun score(note: Note, parsed: Parsed, rarity: Map<Term, Double>): Double {
         if (parsed.isEmpty) return 0.0
         val title = squash(note.title)
         val fileName = squash(note.fileName.removeSuffix(".md").removeSuffix(".MD"))
@@ -159,8 +215,13 @@ object NoteSearch {
         var total = 0.0
         var covered = 0.0
         parsed.terms.forEach { term ->
-            total += term.weight
-            if (term.variants.any { haystack.contains(it) }) covered += term.weight
+            val weight = term.weight * (rarity[term] ?: 1.0)
+            total += weight
+            covered += when {
+                term.variants.any { haystack.contains(it) } -> weight
+                stemIn(term, haystack) -> weight / 2
+                else -> 0.0
+            }
         }
         val coverage = if (total > 0.0) covered / total else 0.0
         if (coverage >= MIN_COVERAGE) best = maxOf(best, 160.0 + 340.0 * coverage)
@@ -179,9 +240,10 @@ object NoteSearch {
     fun rank(notes: List<Note>, query: String, limit: Int = Int.MAX_VALUE): List<NoteHit> {
         val parsed = parse(query)
         if (parsed.isEmpty) return notes.take(limit).map { NoteHit(it, 0.0) }
+        val rarity = rarity(notes.map { squashed(it) }, parsed)
         return notes
             .mapNotNull { note ->
-                val score = score(note, parsed)
+                val score = score(note, parsed, rarity)
                 if (score > 0.0) NoteHit(note, score) else null
             }
             .sortedWith(
