@@ -1,6 +1,8 @@
 package com.corejbh.coradian.ui
 
+import com.corejbh.coradian.ai.AnswerCost
 import com.corejbh.coradian.data.AppLanguage
+import java.util.Locale
 
 /**
  * Every string the app shows, in English, Korean and Japanese.
@@ -79,6 +81,8 @@ data class Strings(
     val fastMode: String,
     val fastOn: String,
     val fastOff: String,
+    /** Under an answer: tokens read, seconds for it, tokens written each second. */
+    val costFormat: String,
     // settings
     val language: String,
     val languageDetail: String,
@@ -138,7 +142,11 @@ data class Strings(
     // about
     val aboutBody: String,
     val shortcuts: String
-)
+) {
+    /** [cost] in one line: how long the phone read before it wrote, and how fast it wrote. */
+    fun answerCost(cost: AnswerCost): String =
+        String.format(Locale.US, costFormat, cost.readTokens, cost.readSeconds, cost.writtenPerSecond)
+}
 
 private val EN = Strings(
     code = "en",
@@ -204,6 +212,7 @@ private val EN = Strings(
     fastMode = "Fast",
     fastOn = "Fast mode on · one or two sentences, no web lookup",
     fastOff = "Fast mode off · full answers, web available",
+    costFormat = "read %1\$d tok in %2\$.1fs · wrote %3\$.1f tok/s",
     language = "Language",
     languageDetail = "English · 한국어 · 日本語",
     aiSection = "On-device AI",
@@ -324,6 +333,7 @@ private val KO = Strings(
     fastMode = "Fast",
     fastOn = "빠른 모드 켜짐 · 한두 문장, 웹 검색 없음",
     fastOff = "빠른 모드 꺼짐 · 전체 답변, 웹 검색 사용",
+    costFormat = "읽기 %1\$d토큰 %2\$.1f초 · 쓰기 초당 %3\$.1f토큰",
     language = "언어",
     languageDetail = "English · 한국어 · 日本語",
     aiSection = "온디바이스 AI",
@@ -444,6 +454,7 @@ private val JA = Strings(
     fastMode = "Fast",
     fastOn = "高速モード オン · 一、二文、ウェブ検索なし",
     fastOff = "高速モード オフ · 通常の回答、ウェブ検索あり",
+    costFormat = "読み %1\$dトークン %2\$.1f秒 · 書き 毎秒%3\$.1fトークン",
     language = "言語",
     languageDetail = "English · 한국어 · 日本語",
     aiSection = "オンデバイス AI",

@@ -406,7 +406,11 @@ private fun AssistantBlock(entry: ChatEntry, state: CoradianUiState) {
             entry.elapsedMillis?.let { elapsed ->
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "${(elapsed / 100.0).toInt() / 10.0}s · ${state.modelName ?: "on-device"}",
+                    listOfNotNull(
+                        "${(elapsed / 100.0).toInt() / 10.0}s",
+                        entry.cost?.let(state.strings::answerCost),
+                        state.modelName ?: "on-device"
+                    ).joinToString(" · "),
                     style = MetaStyle.copy(fontSize = 9.sp),
                     color = Ink.Dim
                 )

@@ -1,6 +1,7 @@
 package com.corejbh.coradian.ai
 
 import com.corejbh.coradian.data.AppLanguage
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -8,7 +9,10 @@ import org.junit.Test
 class PromptTest {
 
     private fun system(language: AppLanguage, web: Boolean = true) =
-        Prompt.system(language, "2026-12-09", noteCount = 12, folderCount = 3, webEnabled = web)
+        Prompt.system(language, webEnabled = web)
+
+    private fun question(context: String = "") =
+        Prompt.question("음속측정기 사용법좀", "2026-12-09", noteCount = 12, folderCount = 3, vaultContext = context)
 
     @Test
     fun `names all five tools`() {
@@ -38,7 +42,7 @@ class PromptTest {
 
     @Test
     fun `carries the vault size and the date`() {
-        val prompt = system(AppLanguage.EN)
+        val prompt = question()
         assertTrue(prompt.contains("12 notes"))
         assertTrue(prompt.contains("3 folders"))
         assertTrue(prompt.contains("2026-12-09"))
@@ -70,28 +74,32 @@ class PromptTest {
     }
 
     @Test
-    fun `the page of notes is carried into the prompt`() {
-        val context = "A search of the vault already ran for this question.\n### 업무/음속측정기 사용법.md\n전원 버튼을 3초"
-        val prompt = Prompt.system(
-            AppLanguage.KO,
-            "2026-12-09",
-            noteCount = 2,
-            folderCount = 1,
-            webEnabled = true,
-            vaultContext = context
+    fun `the rules are the same for every question`() {
+        // They open the prompt. The engine keeps them only while they do not change.
+        AppLanguage.entries.forEach { language ->
+            assertEquals(system(language), system(language))
+            assertFalse(system(language).contains("2026"))
+            assertFalse(system(language).contains("Today is"))
+        }
+    }
+
+    @Test
+    fun `the page of notes travels with the question`() {
+        val prompt = question(
+            "A search of the vault already ran for this question.\n### 업무/음속측정기 사용법.md\n전원 버튼을 3초"
         )
         assertTrue(prompt.contains("업무/음속측정기 사용법.md"))
         assertTrue(prompt.contains("전원 버튼을 3초"))
         // With notes in hand the model is told not to claim a search it did not run.
         assertTrue(prompt.contains("Never claim to have searched"))
-        // The context sits after the rules, before the vault size line.
-        assertTrue(prompt.indexOf("업무/음속측정기") > prompt.indexOf("Rules:"))
-        assertTrue(prompt.indexOf("업무/음속측정기") < prompt.indexOf("Today is"))
+        // The notes come first and the question last.
+        assertTrue(prompt.indexOf("전원 버튼을 3초") < prompt.indexOf(Prompt.QUESTION_HEADER))
+        assertTrue(prompt.endsWith("음속측정기 사용법좀"))
     }
 
     @Test
     fun `without a context it still says to search first`() {
-        val prompt = system(AppLanguage.EN)
+        val prompt = question()
         assertTrue(prompt.contains("Search first, then read the note you need"))
         assertFalse(prompt.contains("Never claim to have searched"))
     }

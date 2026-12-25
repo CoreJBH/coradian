@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.corejbh.coradian.BuildConfig
 import com.corejbh.coradian.ai.ModelCatalog
+import com.corejbh.coradian.ai.NativeLoader
 import com.corejbh.coradian.data.AppLanguage
 import com.corejbh.coradian.ui.components.Glyph
 import com.corejbh.coradian.ui.components.GlyphIcon
@@ -157,7 +158,7 @@ fun SettingsScreen(
             )
             Spacer(Modifier.height(14.dp))
             Text(
-                "llama.cpp · whisper.cpp · ABI ${com.corejbh.coradian.ai.NativeLoader.abi} · " +
+                "llama.cpp (${NativeLoader.engine?.label ?: "-"}) · whisper.cpp · ABI ${NativeLoader.abi} · " +
                     "${ModelCatalog.humanSize(state.availableRam)} ${strings.freeMemory}",
                 style = MetaStyle.copy(fontSize = 9.sp),
                 color = Ink.Dim

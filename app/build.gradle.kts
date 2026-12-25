@@ -93,6 +93,7 @@ android {
         targetSdk = 36
         versionCode = 15
         versionName = "1.1.13"
+        manifestPlaceholders["appLabel"] = "@string/app_name"
 
         // llama.cpp and whisper.cpp are built from the sources in
         // app/src/main/cpp for arm64 only. Both engines are C++ compiled into
@@ -154,6 +155,17 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+        }
+        // The release as it would ship, to try on a phone before it does. It has its own
+        // application id, so it installs beside the real app and never touches its notes,
+        // and the debug key is enough because it can update nobody's app.
+        create("preview") {
+            initWith(getByName("release"))
+            matchingFallbacks += "release"
+            applicationIdSuffix = ".preview"
+            versionNameSuffix = "-preview"
+            signingConfig = signingConfigs.getByName("debug")
+            manifestPlaceholders["appLabel"] = "Coradian 시험판"
         }
     }
 

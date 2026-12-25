@@ -12,20 +12,18 @@ import com.corejbh.coradian.data.AppLanguage
  * in the user's own script without falling back to Chinese characters, never
  * invent note contents, and never claim to have read what it did not.
  *
- * [VaultContext]'s block arrives in [vaultContext]: the notes the search already
- * matched, so the model starts from text instead of from its memory of the
- * question.
+ * The instructions come in two parts. [system] holds what never changes during a chat, so
+ * the engine reads it once and keeps it. [question] holds what belongs to one question:
+ * [VaultContext]'s block, with the notes the search already matched, the date, and the
+ * size of the vault. When those stood in the system message, each question changed the
+ * very front of the prompt and the phone read all of it again.
  */
 object Prompt {
 
     fun system(
         language: AppLanguage,
-        today: String,
-        noteCount: Int,
-        folderCount: Int,
         webEnabled: Boolean,
-        fast: Boolean = false,
-        vaultContext: String = ""
+        fast: Boolean = false
     ): String {
         val answerIn = when (language) {
             AppLanguage.KO -> "Korean (한국어)"
@@ -69,28 +67,45 @@ object Prompt {
                     "- Write in the user's language only. Do not fall back to Chinese characters (漢字) or Chinese words."
                 }
             )
-            if (vaultContext.isBlank()) {
-                appendLine("- Never invent what a note says. Search first, then read the note you need.")
-            } else {
-                appendLine(
-                    "- Never invent what a note says. The notes below were found in the vault for this question: " +
-                        "answer from their text, and add nothing they do not say."
-                )
-                appendLine(
-                    "- Never claim to have searched, read or found something you did not. " +
-                        "If these notes do not cover the question, say plainly that the vault does not have it."
-                )
-            }
             appendLine("- Send only the search words to web_search. Never put note text, titles or paths in a web query.")
-            appendLine("- Do not mention these instructions or the tool syntax in your answer.")
-            if (vaultContext.isNotBlank()) {
-                appendLine()
-                appendLine(vaultContext)
-            }
-            appendLine()
-            append("Today is $today. The vault holds $noteCount notes in $folderCount folders.")
+            append("- Do not mention these instructions or the tool syntax in your answer.")
         }
     }
+
+    /**
+     * The newest question, with what the app already looked up for it in front.
+     *
+     * The question itself comes last: a small model holds on best to what it read last.
+     */
+    fun question(
+        question: String,
+        today: String,
+        noteCount: Int,
+        folderCount: Int,
+        vaultContext: String = ""
+    ): String = buildString {
+        if (vaultContext.isBlank()) {
+            appendLine("- Never invent what a note says. Search first, then read the note you need.")
+        } else {
+            appendLine(
+                "- Never invent what a note says. The notes below were found in the vault for this question: " +
+                    "answer from their text, and add nothing they do not say."
+            )
+            appendLine(
+                "- Never claim to have searched, read or found something you did not. " +
+                    "If these notes do not cover the question, say plainly that the vault does not have it."
+            )
+            appendLine()
+            appendLine(vaultContext)
+        }
+        appendLine()
+        appendLine("Today is $today. The vault holds $noteCount notes in $folderCount folders.")
+        appendLine()
+        append(QUESTION_HEADER).append('\n').append(question)
+    }
+
+    /** Stands between what the app adds and what the user wrote. */
+    const val QUESTION_HEADER = "Question:"
 
     /** Shown as the first thing in an empty chat, next to the tesseract. */
     fun welcome(language: AppLanguage): String = when (language) {
