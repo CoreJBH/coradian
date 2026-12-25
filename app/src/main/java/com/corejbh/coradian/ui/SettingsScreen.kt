@@ -30,6 +30,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.corejbh.coradian.BuildConfig
+import com.corejbh.coradian.ai.CpuProfile
+import com.corejbh.coradian.ai.ModelCandidate
 import com.corejbh.coradian.ai.ModelCatalog
 import com.corejbh.coradian.ai.NativeLoader
 import com.corejbh.coradian.data.AppLanguage
@@ -58,6 +60,8 @@ fun SettingsScreen(
     onToggleWeb: (Boolean) -> Unit,
     onOpenShop: () -> Unit,
     onUnload: () -> Unit,
+    onDownload: (ModelCandidate) -> Unit,
+    onSelectModel: (String) -> Unit,
     onTranscribe: () -> Unit,
     onSetWhisperLanguage: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -101,6 +105,15 @@ fun SettingsScreen(
                 checked = state.aiEnabled,
                 onCheckedChange = onToggleAi
             )
+            Section(strings.chooseModel, strings.chooseModelDetail)
+            ModelCatalog.Choice.shown(matrix = CpuProfile.Engine.I8MM in CpuProfile.engines).forEach { choice ->
+                ModelChoiceRow(
+                    choice = choice,
+                    state = state,
+                    onDownload = { onDownload(choice.candidate) },
+                    onSelect = { onSelectModel(choice.candidate.fileName) }
+                )
+            }
             Row(
                 Modifier.fillMaxWidth().padding(vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -206,6 +219,56 @@ fun Section(title: String, detail: String) {
         )
     }
     Spacer(Modifier.height(10.dp))
+}
+
+/** One of the three models: what it is good for, its size, and the one thing to do with it. */
+@Composable
+private fun ModelChoiceRow(
+    choice: ModelCatalog.Choice,
+    state: CoradianUiState,
+    onDownload: () -> Unit,
+    onSelect: () -> Unit
+) {
+    val strings = state.strings
+    val candidate = choice.candidate
+    val installed = candidate.fileName in state.installedModels
+    val active = installed && state.modelName == candidate.fileName
+    val progress = state.downloads[candidate.repoId]
+    val (name, detail) = when (choice) {
+        ModelCatalog.Choice.QUICK -> strings.modelQuick to strings.modelQuickDetail
+        ModelCatalog.Choice.COMPRESSED -> strings.modelPacked to strings.modelPackedDetail
+        ModelCatalog.Choice.SMART -> strings.modelSmart to strings.modelSmartDetail
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 5.dp)
+            .border(1.dp, if (active) Ink.BorderBright else Ink.Border, RoundedCornerShape(8.dp))
+            .padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                "$name · ${ModelCatalog.humanSize(candidate.sizeBytes)}",
+                style = TextStyle(fontSize = 14.sp),
+                color = if (active) Ink.Cyan else Ink.Muted
+            )
+            Spacer(Modifier.height(3.dp))
+            Text(detail, style = TextStyle(fontSize = 11.5.sp, lineHeight = 17.sp), color = Ink.Dim)
+            // Once it is loaded its own memory is no longer free, so only before that.
+            if (!active && state.availableRam > 0 && !ModelCatalog.hasRoom(candidate, state.availableRam)) {
+                Spacer(Modifier.height(3.dp))
+                Text(strings.lowMemory, style = TextStyle(fontSize = 11.sp, lineHeight = 16.sp), color = Ink.CyanDeep)
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        when {
+            progress != null -> Text("${(progress * 100).toInt()}%", style = MetaStyle.copy(fontSize = 11.sp), color = Ink.Cyan)
+            active -> Text(strings.modelInUse, style = MetaStyle.copy(fontSize = 10.sp), color = Ink.Dim)
+            installed -> Action(strings.useModel, onSelect)
+            else -> Action(strings.download, onDownload)
+        }
+    }
 }
 
 @Composable

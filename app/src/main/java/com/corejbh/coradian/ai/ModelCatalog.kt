@@ -197,8 +197,35 @@ object ModelCatalog {
     val DEFAULT_REPO = "unsloth/Qwen3.5-2B-GGUF"
     val DEFAULT_FILE = "Qwen3.5-2B-Q4_K_M.gguf"
 
-    fun curated(): List<ModelCandidate> = listOf(
-        ModelCandidate(
+    /** The three models a person is asked to choose from, lightest first. */
+    enum class Choice(val candidate: ModelCandidate) {
+        QUICK(QWEN_2B), COMPRESSED(BONSAI_4B), SMART(QWEN_4B);
+
+        companion object {
+            /**
+             * The order they are shown in. Bonsai stands first, where the processor has the
+             * [matrix] instructions its code is written for; elsewhere it is the slowest of
+             * the three to read a question, and stands last.
+             */
+            fun shown(matrix: Boolean): List<Choice> =
+                if (matrix) listOf(COMPRESSED, QUICK, SMART) else listOf(QUICK, SMART, COMPRESSED)
+        }
+    }
+
+    fun curated(): List<ModelCandidate> = Choice.entries.map { it.candidate }
+
+    /**
+     * True when [candidate] can be loaded without pushing the phone to its limit. The file
+     * is mapped, not copied, so it needs less than the shop's ranking assumes.
+     */
+    fun hasRoom(candidate: ModelCandidate, availableBytes: Long): Boolean =
+        availableBytes >= candidate.sizeBytes + ROOM_BESIDE_MODEL
+
+    /** The chat window, the saved reading states and the app itself. */
+    private const val ROOM_BESIDE_MODEL = 700L * 1024 * 1024
+
+    private val QWEN_2B: ModelCandidate
+        get() = ModelCandidate(
             repoId = DEFAULT_REPO,
             fileName = DEFAULT_FILE,
             sizeBytes = 1_280_835_840L,
@@ -206,17 +233,25 @@ object ModelCatalog {
             lastModified = 1_772_466_455L,
             languages = setOf("en", "ko", "ja", "multilingual"),
             tags = listOf("gguf", "qwen", "conversational", "multilingual")
-        ),
-        ModelCandidate(
-            repoId = "bartowski/Qwen2.5-3B-Instruct-GGUF",
-            fileName = "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
-            sizeBytes = 1_929_903_264L,
-            downloads = 75_687,
-            lastModified = 1_727_727_810L,
-            languages = setOf("en", "ko", "ja", "multilingual"),
+        )
+
+    /**
+     * Qwen3.5-4B with every weight brought down to -1, 0 or 1, by PrismML. Only its Q2_0
+     * file runs on llama.cpp itself; the two smaller ones need PrismML's own engine.
+     * The size is PrismML's rounded figure.
+     */
+    private val BONSAI_4B: ModelCandidate
+        get() = ModelCandidate(
+            repoId = "prism-ml/Ternary-Bonsai-2-4B-gguf",
+            fileName = "Ternary-Bonsai-2-4B-Q2_0.gguf",
+            sizeBytes = 1_210_000_000L,
+            lastModified = 1_792_022_400L,
+            languages = setOf("multilingual"),
             tags = listOf("gguf", "qwen", "conversational")
-        ),
-        ModelCandidate(
+        )
+
+    private val QWEN_4B: ModelCandidate
+        get() = ModelCandidate(
             repoId = "unsloth/Qwen3.5-4B-GGUF",
             fileName = "Qwen3.5-4B-Q4_K_M.gguf",
             sizeBytes = 2_740_937_888L,
@@ -225,7 +260,6 @@ object ModelCatalog {
             languages = setOf("en", "ko", "ja", "multilingual"),
             tags = listOf("gguf", "qwen", "conversational", "multilingual")
         )
-    )
 
     /** Whisper models offered in settings; the multilingual ones, by design. */
     fun whisperModels(): List<ModelCandidate> = listOf(
@@ -279,6 +313,8 @@ object ModelCatalog {
         val lower = fileName.lowercase()
         if (!lower.endsWith(".gguf")) return null
         if (lower.contains("mmproj") || lower.contains("imatrix") || lower.contains("lora")) return null
+        // PrismML's own packings and draft models: this engine refuses them after the download.
+        if (listOf("pq2_0", "ptq1_0", "dflash").any { it in lower }) return null
         if (Regex("-0000[2-9]-of-").containsMatchIn(lower)) return null
         return repo.copy(
             fileName = fileName,

@@ -59,6 +59,10 @@ A vault of plain Markdown files, plus a local agent that can read them.
   says how long reading took and how fast it wrote. Nothing is loaded until you ask the
   first question, and `AI OFF` frees it again — 0 MB of model memory while you are only
   reading notes.
+* **Three models to choose from**, in Settings: Qwen3.5 2B for quick answers, Qwen3.5 4B for
+  the best ones, and Bonsai 2 4B, the 4B with every weight brought down to -1, 0 or 1, in a
+  file the size of the 2B. The engine has its own code for such weights on phones with the
+  matrix instructions (`ggml-cpu/repack.cpp`, checked by `tools/ternary_kernel_test.cpp`).
 * **`Fast` mode.** One tap in the chat bar (the `⚡ Fast` capsule) trades the full answer
   for a quicker one: the reply is capped at 384 tokens with a one-or-two-sentence
   instruction, the vault excerpt shrinks to a short page, and the DuckDuckGo lookup is
