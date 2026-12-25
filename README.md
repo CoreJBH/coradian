@@ -6,7 +6,7 @@
 
 <p align="center"><b>An offline Markdown vault with an agent that runs on your phone.</b><br>
 Your notes are <code>.md</code> files you can open with any editor. The model that answers questions about them
-is loaded from a file you choose, runs on the phone's CPU, and never sends a note anywhere.</p>
+is loaded from a file you choose and runs on the phone's CPU. Web lookups are off until you turn them on.</p>
 
 <p align="center">
   <img alt="Release v1.1.12" src="https://img.shields.io/badge/release-v1.1.12-00D8EB?style=flat-square">
@@ -63,8 +63,10 @@ A vault of plain Markdown files, plus a local agent that can read them.
   reload of a gigabyte of weights to change one number.
 * **Five tools, no more.** `search_notes`, `read_note`, `create_note`, `append_note`,
   `web_search`. The first four touch only the vault; the fifth sends a search string to
-  DuckDuckGo and nothing else. Note text is never put in a web query — the prompt says
-  so, and the tool's only input is the query.
+  DuckDuckGo and nothing else, and only while `Web` is on, which it is not until you
+  turn it on. The model writes the search string after reading your notes. It is told to
+  keep note text out of it and a long query is refused, but no code can rule out a word
+  from a note, so leave `Web` off for a vault that must never leave the phone.
 * **Documents in.** `.md`, `.txt`, `.csv`, source code, `.docx`, `.xlsx`, `.pptx`,
   `.hwpx` and PDF text layers can be attached to a question or opened as text.
 * **Voice notes.** Pick an `.m4a`, `.mp3` or `.wav`; it is decoded to 16 kHz PCM on the
@@ -89,7 +91,7 @@ A vault of plain Markdown files, plus a local agent that can read them.
 Requires JDK 17, Android SDK 36, NDK `30.0.16248370` and CMake 3.22.1.
 
 ```bash
-./gradlew :app:testDebugUnitTest   # 302 unit tests, JVM only
+./gradlew :app:testDebugUnitTest   # the unit tests, JVM only
 ./gradlew :app:lintDebug
 ./gradlew :app:assembleDebug       # builds libcoradian_llama.so + libcoradian_whisper.so
 ./gradlew :app:assembleRelease -Pcoradian.unsignedRelease=true

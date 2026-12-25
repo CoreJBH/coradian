@@ -69,7 +69,7 @@ data class CoradianUiState(
     val index: LinkIndex = LinkIndex.EMPTY,
     val totalBytes: Long = 0,
     val aiEnabled: Boolean = true,
-    val webEnabled: Boolean = true,
+    val webEnabled: Boolean = SettingsStore.WEB_ENABLED_DEFAULT,
     /** The chat's `Fast` mode: shorter answers, no web lookup, more threads. */
     val fastMode: Boolean = false,
     val chat: List<ChatEntry> = emptyList(),

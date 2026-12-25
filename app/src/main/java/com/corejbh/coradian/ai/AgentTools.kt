@@ -135,6 +135,9 @@ class AgentTools(
         if (!webEnabled()) {
             return Result("web_search", "Web is off. Answer from the vault, or ask the user to turn Web on.", false)
         }
+        if (query.length > MAX_QUERY_CHARS) {
+            return Result("web_search", "The query is too long. Use a few search words, never text from a note.", false)
+        }
         val hits = webSearch(query)
         if (hits.isEmpty()) return Result("web_search", "No web results for \"$query\".", true)
         val text = buildString {
@@ -149,5 +152,8 @@ class AgentTools(
         const val MAX_SEARCH_HITS = 8
         const val MAX_NOTE_CHARS = 6000
         const val MAX_WEB_HITS = 4
+
+        /** Room for search words, not for a paragraph copied out of a note. */
+        const val MAX_QUERY_CHARS = 120
     }
 }
