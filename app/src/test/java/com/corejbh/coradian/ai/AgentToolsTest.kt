@@ -117,6 +117,38 @@ class AgentToolsTest {
     }
 
     @Test
+    fun `append_note finds a note by its title, file name or link`() {
+        for (name in listOf("Alpha", "alpha", "2026-a", "2026-a.md", "[[Alpha]]", "Work/2026-a")) {
+            val vault = FakeVault(listOf(note("Work/2026-a.md", "Alpha", "first")))
+            val result = tools(vault).execute(ToolCall("append_note", mapOf("title" to name, "content" to "second")))
+            assertTrue(name, result.ok)
+            assertTrue(name, vault.notes.first().content.contains("second"))
+        }
+    }
+
+    @Test
+    fun `append_note never writes to a note that only mentions the name`() {
+        val vault = FakeVault(listOf(note("diary.md", "Diary", "bought milk, shopping took an hour")))
+        val result = tools(vault).execute(
+            ToolCall("append_note", mapOf("title" to "Shopping", "content" to "- eggs"))
+        )
+        assertFalse(result.ok)
+        assertEquals(0, vault.saved)
+        assertTrue(result.text.contains("Nothing was written"))
+    }
+
+    @Test
+    fun `append_note asks for the path when two notes share a name`() {
+        val vault = FakeVault(listOf(note("Work/Plan.md", "Plan", "a"), note("Home/Plan.md", "Plan", "b")))
+        val result = tools(vault).execute(
+            ToolCall("append_note", mapOf("title" to "Plan", "content" to "c"))
+        )
+        assertFalse(result.ok)
+        assertEquals(0, vault.saved)
+        assertTrue(result.text.contains("Work/Plan.md") && result.text.contains("Home/Plan.md"))
+    }
+
+    @Test
     fun `web_search refuses while the toggle is off`() {
         val result = tools(FakeVault(), web = false)
             .execute(ToolCall("web_search", mapOf("query" to "bitcoin")))
@@ -135,7 +167,21 @@ class AgentToolsTest {
     }
 
     @Test
-    fun `web_search never receives note text`() {
+    fun `web_search refuses a paragraph instead of search words`() {
+        var asked = 0
+        val tools = AgentTools(FakeVault(), webEnabled = { true }, webSearch = { asked++; emptyList() })
+        val result = tools.execute(ToolCall("web_search", mapOf("query" to "my private words ".repeat(20))))
+        assertFalse(result.ok)
+        assertEquals(0, asked)
+    }
+
+    @Test
+    fun `the web is off until the user turns it on`() {
+        assertFalse(com.corejbh.coradian.data.SettingsStore.WEB_ENABLED_DEFAULT)
+    }
+
+    @Test
+    fun `web_search sends the query as the model wrote it`() {
         var received: String? = null
         val tools = AgentTools(
             FakeVault(listOf(note("secret.md", "Secret", "my private words"))),

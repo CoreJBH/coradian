@@ -69,7 +69,7 @@ data class CoradianUiState(
     val index: LinkIndex = LinkIndex.EMPTY,
     val totalBytes: Long = 0,
     val aiEnabled: Boolean = true,
-    val webEnabled: Boolean = true,
+    val webEnabled: Boolean = SettingsStore.WEB_ENABLED_DEFAULT,
     /** The chat's `Fast` mode: shorter answers, no web lookup, more threads. */
     val fastMode: Boolean = false,
     val chat: List<ChatEntry> = emptyList(),
@@ -304,8 +304,8 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         settings.aiEnabled = enabled
         _state.update { it.copy(aiEnabled = enabled) }
         if (!enabled) {
-            // Freeing a model waits for a running generation to notice the cancel
-            // flag, so it must not run on the main thread.
+            // Handing back a gigabyte of weights takes a moment, so it stays off
+            // the main thread.
             viewModelScope.launch(Dispatchers.IO) { engine.unload() }
             _state.update { it.copy(modelName = null, status = AiStatus.IDLE, activeTool = null) }
         }

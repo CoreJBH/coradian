@@ -48,8 +48,13 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_AI_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_AI_ENABLED, value).apply()
 
+    /**
+     * Whether the agent may look things up. Off until the user turns it on: the
+     * model writes the query itself, right after reading the user's notes, and
+     * no code can tell whether a word in it came from one of them.
+     */
     var webEnabled: Boolean
-        get() = prefs.getBoolean(KEY_WEB_ENABLED, true)
+        get() = prefs.getBoolean(KEY_WEB_ENABLED, WEB_ENABLED_DEFAULT)
         set(value) = prefs.edit().putBoolean(KEY_WEB_ENABLED, value).apply()
 
     /**
@@ -83,14 +88,16 @@ class SettingsStore(context: Context) {
         return picked
     }
 
-    private companion object {
-        const val KEY_LANGUAGE = "language"
-        const val KEY_LANGUAGE_CHOSEN = "language_chosen"
-        const val KEY_AI_ENABLED = "ai_enabled"
-        const val KEY_WEB_ENABLED = "web_enabled"
-        const val KEY_FAST_MODE = "fast_mode"
-        const val KEY_LLAMA_MODEL = "llama_model"
-        const val KEY_WHISPER_MODEL = "whisper_model"
-        const val KEY_WHISPER_LANGUAGE = "whisper_language"
+    companion object {
+        const val WEB_ENABLED_DEFAULT = false
+
+        private const val KEY_LANGUAGE = "language"
+        private const val KEY_LANGUAGE_CHOSEN = "language_chosen"
+        private const val KEY_AI_ENABLED = "ai_enabled"
+        private const val KEY_WEB_ENABLED = "web_enabled"
+        private const val KEY_FAST_MODE = "fast_mode"
+        private const val KEY_LLAMA_MODEL = "llama_model"
+        private const val KEY_WHISPER_MODEL = "whisper_model"
+        private const val KEY_WHISPER_LANGUAGE = "whisper_language"
     }
 }

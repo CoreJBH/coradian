@@ -97,9 +97,15 @@ class AgentTools(
     }
 
     private fun appendNote(reference: String?, content: String): Result {
-        val note = resolve(reference) ?: return Result(
+        val named = named(reference)
+        val note = named.singleOrNull() ?: return Result(
             "append_note",
-            "No note named \"${reference.orEmpty()}\"",
+            if (named.isEmpty()) {
+                "No note named \"${reference.orEmpty()}\". Nothing was written. Use create_note, or search and give the path."
+            } else {
+                "${named.size} notes are named \"${reference.orEmpty()}\". Nothing was written. Give the path: " +
+                    named.take(MAX_SEARCH_HITS).joinToString { it.path }
+            },
             false
         )
         if (content.isBlank()) return Result("append_note", "append_note needs content", false)
@@ -107,6 +113,25 @@ class AgentTools(
         val saved = vault.save(note.path, updated)
             ?: return Result("append_note", "could not write to ${note.path}", false)
         return Result("append_note", "Updated ${saved.path} (${saved.content.length} chars)", true, openedNote = saved.path)
+    }
+
+    /**
+     * The notes that carry exactly this path, title or file name.
+     *
+     * [resolve] may fall back to the best search hit, which is fine for reading:
+     * the answer says which note it was. Writing is different. A name that is
+     * only close would put the text into a note the user never mentioned, with
+     * nothing on screen to say so, so a write needs the note itself.
+     */
+    private fun named(reference: String?): List<Note> {
+        val clean = reference?.trim()?.removeSurrounding("[[", "]]")?.trim().orEmpty()
+        if (clean.isEmpty()) return emptyList()
+        (vault.note(clean) ?: vault.note("$clean.md"))?.let { return listOf(it) }
+        val name = clean.removeSuffix(".md")
+        return vault.search(name).filter {
+            it.title.equals(name, true) ||
+                it.path.substringAfterLast('/').removeSuffix(".md").equals(name, true)
+        }
     }
 
     private fun resolve(reference: String?): Note? {
@@ -135,6 +160,9 @@ class AgentTools(
         if (!webEnabled()) {
             return Result("web_search", "Web is off. Answer from the vault, or ask the user to turn Web on.", false)
         }
+        if (query.length > MAX_QUERY_CHARS) {
+            return Result("web_search", "The query is too long. Use a few search words, never text from a note.", false)
+        }
         val hits = webSearch(query)
         if (hits.isEmpty()) return Result("web_search", "No web results for \"$query\".", true)
         val text = buildString {
@@ -149,5 +177,8 @@ class AgentTools(
         const val MAX_SEARCH_HITS = 8
         const val MAX_NOTE_CHARS = 6000
         const val MAX_WEB_HITS = 4
+
+        /** Room for search words, not for a paragraph copied out of a note. */
+        const val MAX_QUERY_CHARS = 120
     }
 }
