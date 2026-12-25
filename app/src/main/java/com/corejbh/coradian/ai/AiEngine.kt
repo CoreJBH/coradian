@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.os.Build
 import android.os.PowerManager
+import com.corejbh.coradian.BuildConfig
 import com.corejbh.coradian.data.AppLanguage
 import com.corejbh.coradian.data.Note
 import com.corejbh.coradian.data.NoteHit
@@ -12,6 +13,7 @@ import com.corejbh.coradian.data.SettingsStore
 import com.corejbh.coradian.data.VaultRepository
 import com.corejbh.coradian.data.VaultSnapshot
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.LocalDateTime
@@ -21,6 +23,9 @@ import java.time.ZoneId
 sealed interface AiEvent {
     /** The model is being read off disk and put into memory. */
     data object LoadingModel : AiEvent
+
+    /** The model is there, and reads the question. */
+    data object Reading : AiEvent
 
     /** Visible text arrived. */
     data class Token(val text: String) : AiEvent
@@ -43,7 +48,8 @@ sealed interface AiEvent {
         val text: String,
         val elapsedMillis: Long,
         val tools: List<String>,
-        val cost: AnswerCost? = null
+        val cost: AnswerCost? = null,
+        val timing: AnswerTiming? = null
     ) : AiEvent
 
     data class Failed(val reason: Reason, val detail: String? = null) : AiEvent
@@ -72,8 +78,8 @@ data class AiMessage(val role: String, val content: String)
  * The on-device agent.
  *
  * Ownership is deliberately narrow. The model handle lives here and nowhere
- * else: [load] is called the first time a question needs it, [unload] frees it,
- * and between those moments the app holds no model memory at all. A generation
+ * else: [load] is called by a question, or ahead of it by [prepare], and [unload]
+ * frees it. A generation
  * runs on the io dispatcher, one at a time ([ModelSlot.turn]), and every tool
  * call goes through [AgentTools], so the only effects an answer can have are
  * the five tools' effects on the vault.
@@ -96,6 +102,14 @@ class AiEngine(
     @Volatile
     private var inspectedArch: String? = null
 
+    /** True while [prepare] has the model, so that only it is stopped by [stopPreparing]. */
+    @Volatile
+    private var preparing = false
+
+    /** How long the last load took, until an answer has said so, and who asked for it. */
+    private var loadMillis: Long? = null
+    private var loadedAhead = false
+
     fun isLoaded(): Boolean = slot.handle != 0L
 
     fun loadedModelName(): String? = slot.loadedPath?.let { File(it).name }
@@ -115,10 +129,70 @@ class AiEngine(
         return power?.currentThermalStatus ?: CpuProfile.THERMAL_NONE
     }
 
-    private fun availableMemory(): Long {
+    private fun memory(): ActivityManager.MemoryInfo {
         val info = ActivityManager.MemoryInfo()
         (context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.getMemoryInfo(info)
-        return info.availMem
+        return info
+    }
+
+    private fun phone(): Preload.Phone {
+        val memory = memory()
+        val power = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        return Preload.Phone(
+            thermalStatus = thermalStatus(),
+            powerSave = power?.isPowerSaveMode == true,
+            availableBytes = memory.availMem,
+            lowMemory = memory.lowMemory
+        )
+    }
+
+    private fun activeModel(): File? = models.file(settings.llamaModel) ?: models.firstModel()
+
+    /**
+     * Loads the model and reads the rules before there is a question, if the phone can
+     * spare it ([Preload]). A question that comes meanwhile waits for the rest of it, which
+     * it would have had to do itself.
+     *
+     * A failure is not reported: the question that needs the model reports it.
+     */
+    suspend fun prepare(language: AppLanguage, webEnabled: Boolean, fast: Boolean) = slot.turn {
+        if (slot.interrupted) return@turn
+        preparing = true
+        try {
+            val phone = phone()
+            if (!isLoaded()) {
+                val size = withContext(Dispatchers.IO) { activeModel()?.length() ?: 0L }
+                if (!Preload.allowed(phone, size) || load(ahead = true) != null) return@turn
+            }
+            if (!slot.interrupted && Preload.mayRead(phone)) readRules(language, webAllowed(webEnabled, fast), fast)
+        } finally {
+            preparing = false
+        }
+    }
+
+    /** Stops a [prepare] that is under way. It never touches an answer. */
+    fun stopPreparing() {
+        if (preparing) slot.interrupt()
+    }
+
+    /** Has the engine read the system message, or put back what it had read of it before. */
+    private suspend fun readRules(language: AppLanguage, webAllowed: Boolean, fast: Boolean) {
+        val handle = slot.handle
+        val model = slot.loadedPath?.let(::File) ?: return
+        if (handle == 0L) return
+        LlamaBridge.setThreads(handle, CpuProfile.threadsNow(thermalStatus()))
+        withContext(Dispatchers.IO) {
+            val system = Prompt.system(language, webAllowed, fast, ToolFormat.forModel(inspectedArch))
+            val rules = LlamaBridge.formatChat(handle, listOf("system" to system), addAssistant = false)
+            // The cache directory: the system may empty it, and then the rules are read again.
+            val directory = File(context.cacheDir, STATE_DIRECTORY)
+            val build = "${BuildConfig.VERSION_CODE} ${NativeLoader.COARDIAN_ABI} ${NativeLoader.engine} $CONTEXT_SIZE"
+            val file = Preload.stateFile(directory, model, rules, build)
+            when (LlamaBridge.warm(handle, rules, file)) {
+                LlamaBridge.Warmth.READ, LlamaBridge.Warmth.RESTORED -> Preload.tidy(directory, file)
+                else -> Unit
+            }
+        }
     }
 
     /**
@@ -126,11 +200,11 @@ class AiEngine(
      *
      * @return null on success, or the reason it could not be loaded.
      */
-    private suspend fun load(): AiEvent.Reason? {
+    private suspend fun load(ahead: Boolean = false): AiEvent.Reason? {
         if (isLoaded()) return null
         if (!LlamaBridge.available()) return AiEvent.Reason.ENGINE_MISSING
-        val file = models.file(settings.llamaModel) ?: models.firstModel()
-            ?: return AiEvent.Reason.MODEL_MISSING
+        val file = activeModel() ?: return AiEvent.Reason.MODEL_MISSING
+        val startedAt = System.nanoTime()
 
         // Read the header before committing a gigabyte to memory: a saved web
         // page and a truncated file are told apart here, and the architecture
@@ -143,7 +217,9 @@ class AiEngine(
         }
         inspectedArch = probe.takeIf { it.isNotBlank() }
 
-        val newHandle = withContext(Dispatchers.IO) {
+        // Not to be cancelled: the engine finishes the load either way, and a coroutine that
+        // had gone by then would leave the model in memory with nobody to free it.
+        val newHandle = withContext(NonCancellable + Dispatchers.IO) {
             LlamaBridge.load(
                 path = file.absolutePath,
                 contextSize = CONTEXT_SIZE,
@@ -151,8 +227,8 @@ class AiEngine(
                 // then asks for what the phone's temperature allows.
                 threads = CpuProfile.threadsNow(CpuProfile.THERMAL_NONE),
                 cores = CpuProfile.mask(CpuProfile.fastCores),
-                repack = CpuProfile.mayRepack(availableMemory(), file.length())
-            )
+                repack = CpuProfile.mayRepack(memory().availMem, file.length())
+            ).also { if (it != 0L) slot.fill(it, file.absolutePath) }
         }
         if (newHandle == 0L) {
             val reason = LlamaBridge.lastError()
@@ -167,7 +243,8 @@ class AiEngine(
                 else -> AiEvent.Reason.MODEL_LOAD_FAILED
             }
         }
-        slot.fill(newHandle, file.absolutePath)
+        loadMillis = (System.nanoTime() - startedAt) / 1_000_000
+        loadedAhead = ahead
         if (settings.llamaModel != file.name) settings.llamaModel = file.name
         return null
     }
@@ -198,22 +275,43 @@ class AiEngine(
         webEnabled: Boolean,
         fast: Boolean = false,
         onEvent: (AiEvent) -> Unit
-    ) = slot.turn {
-        // Say "loading the model" only when there is a model to load: after the
-        // first question the wait is prefill, and the chat line says thinking.
+    ) {
+        val askedAt = System.nanoTime()
+        // Say "loading the model" only when there is a model to load: once it is there
+        // the wait is reading, and the chat line says thinking. Said before the turn
+        // begins, because a load that [prepare] has begun is what it may be waiting for.
         if (!isLoaded()) onEvent(AiEvent.LoadingModel)
+        slot.turn { answerNow(askedAt, history, language, webEnabled, fast, onEvent) }
+    }
+
+    private suspend fun answerNow(
+        askedAt: Long,
+        history: List<AiMessage>,
+        language: AppLanguage,
+        webEnabled: Boolean,
+        fast: Boolean,
+        onEvent: (AiEvent) -> Unit
+    ) {
+        // Stopped while it was waiting for the turn.
+        if (slot.interrupted) {
+            onEvent(AiEvent.Done("", 0L, emptyList()))
+            return
+        }
         val loadFailure = load()
         if (loadFailure != null) {
             onEvent(AiEvent.Failed(loadFailure, detailFor(loadFailure)))
-            return@turn
+            return
         }
+        val loaded = loadMillis
+        loadMillis = null
 
         // Stopped, or the model turned off, while it was still loading.
         val activeHandle = slot.handle
         if (slot.interrupted || activeHandle == 0L) {
             onEvent(AiEvent.Done("", 0L, emptyList()))
-            return@turn
+            return
         }
+        onEvent(AiEvent.Reading)
 
         var threads = CpuProfile.threadsNow(thermalStatus())
         LlamaBridge.setThreads(activeHandle, threads)
@@ -222,6 +320,8 @@ class AiEngine(
         // thing that waits on a lookup, so it is refused at the tool and named
         // as unavailable in the prompt instead of being offered and timing out.
         val webAllowed = webAllowed(webEnabled, fast)
+        // Mostly there already. After a load it comes from the file in a moment.
+        readRules(language, webAllowed, fast)
         val turns = history.filter { it.role == "user" || it.role == "assistant" }
         // Read the vault before the model writes anything. A 2B model on a phone
         // does not reliably decide to call search_notes, and when it does not it
@@ -256,7 +356,7 @@ class AiEngine(
         val asked = built.lastOrNull { it.role == "user" }
 
         val usedTools = ArrayList<String>()
-        val startedAt = System.currentTimeMillis()
+        var firstWordAt = 0L
         val answerBudget = tokenBudget(fast)
         var final = ""
         var cost: AnswerCost? = null
@@ -309,6 +409,7 @@ class AiEngine(
                         }
                         val visible = gate.push(outsideThink)
                         if (visible.isNotEmpty()) {
+                            if (firstWordAt == 0L && visible.isNotBlank()) firstWordAt = System.nanoTime()
                             streamed.append(visible)
                             onEvent(AiEvent.Token(visible))
                         }
@@ -399,7 +500,12 @@ class AiEngine(
             }
         }
 
-        onEvent(AiEvent.Done(final, System.currentTimeMillis() - startedAt, usedTools, cost))
+        val timing = AnswerTiming(
+            loadMillis = loaded,
+            loadedAhead = loadedAhead,
+            firstWordMillis = firstWordAt.takeIf { it != 0L }?.let { (it - askedAt) / 1_000_000 }
+        )
+        onEvent(AiEvent.Done(final, (System.nanoTime() - askedAt) / 1_000_000, usedTools, cost, timing))
     }
 
     /**
@@ -509,6 +615,9 @@ class AiEngine(
          * reason to read more: the budgets below stay what they were.
          */
         const val CONTEXT_SIZE = 8192
+
+        /** Below the cache directory. It holds what was read of the app's own rules, never a note. */
+        const val STATE_DIRECTORY = "rules"
 
         /** Hits the search hands over; at most [VaultContext.MAX_NOTES] are shown. */
         const val SEARCH_LIMIT = 12

@@ -1,6 +1,7 @@
 package com.corejbh.coradian.ui
 
 import com.corejbh.coradian.ai.AnswerCost
+import com.corejbh.coradian.ai.AnswerTiming
 import com.corejbh.coradian.data.AppLanguage
 import java.util.Locale
 
@@ -83,6 +84,9 @@ data class Strings(
     val fastOff: String,
     /** Under an answer: tokens read, seconds for it, tokens written each second. */
     val costFormat: String,
+    val loadFormat: String,
+    val loadedAheadFormat: String,
+    val firstWordFormat: String,
     // settings
     val language: String,
     val languageDetail: String,
@@ -107,6 +111,8 @@ data class Strings(
     val modelPackedDetail: String,
     val modelSmart: String,
     val modelSmartDetail: String,
+    val modelTiny: String,
+    val modelTinyDetail: String,
     val useModel: String,
     val lowMemory: String,
     // model shop
@@ -156,6 +162,14 @@ data class Strings(
     /** [cost] in one line: how long the phone read before it wrote, and how fast it wrote. */
     fun answerCost(cost: AnswerCost): String =
         String.format(Locale.US, costFormat, cost.readTokens, cost.readSeconds, cost.writtenPerSecond)
+
+    /** Loading, when this answer is the first after it, and the wait for the first word. */
+    fun answerTiming(timing: AnswerTiming): String? = listOfNotNull(
+        timing.loadMillis?.let {
+            String.format(Locale.US, if (timing.loadedAhead) loadedAheadFormat else loadFormat, it / 1000.0)
+        },
+        timing.firstWordMillis?.let { String.format(Locale.US, firstWordFormat, it / 1000.0) }
+    ).joinToString(" · ").ifEmpty { null }
 }
 
 private val EN = Strings(
@@ -223,10 +237,13 @@ private val EN = Strings(
     fastOn = "Fast mode on · one or two sentences, no web lookup",
     fastOff = "Fast mode off · full answers, web available",
     costFormat = "read %1\$d tok in %2\$.1fs · wrote %3\$.1f tok/s",
+    loadFormat = "loaded in %1\$.1fs",
+    loadedAheadFormat = "loaded ahead in %1\$.1fs",
+    firstWordFormat = "first word %1\$.1fs",
     language = "Language",
     languageDetail = "English · 한국어 · 日本語",
     aiSection = "On-device AI",
-    aiDetail = "llama.cpp runs the model on this phone. It loads on the first question and unloads with AI OFF.",
+    aiDetail = "llama.cpp runs the model on this phone. It loads when the chat opens, so that the first answer comes sooner, and unloads with AI OFF or five minutes after you leave the app. A warm phone, battery saver or little free memory puts loading off until you ask.",
     webSection = "Web access",
     webDetail = "DuckDuckGo lookups for the agent. Only the search text leaves the phone. The AI writes it after reading your notes, so a word from a note can end up in it.",
     modelsSection = "Models",
@@ -245,7 +262,9 @@ private val EN = Strings(
     modelPacked = "Compressed",
     modelPackedDetail = "Bonsai 2 4B. A 4B model squeezed to the size of the 2B. It knows less than the full 4B.",
     modelSmart = "Smart",
-    modelSmartDetail = "Qwen3.5 4B. The best answers of the three, and the slowest and warmest.",
+    modelSmartDetail = "Qwen3.5 4B. The best answers here, and the slowest and warmest.",
+    modelTiny = "For comparison",
+    modelTinyDetail = "Bonsai 2 2B. The smallest, and it knows less than Quick does. Only here to compare.",
     useModel = "Use",
     lowMemory = "Little memory is free. Close other apps first, or it may be slow or stop.",
     modelShop = "Model shop",
@@ -354,10 +373,13 @@ private val KO = Strings(
     fastOn = "빠른 모드 켜짐 · 한두 문장, 웹 검색 없음",
     fastOff = "빠른 모드 꺼짐 · 전체 답변, 웹 검색 사용",
     costFormat = "읽기 %1\$d토큰 %2\$.1f초 · 쓰기 초당 %3\$.1f토큰",
+    loadFormat = "불러오기 %1\$.1f초",
+    loadedAheadFormat = "미리 불러오기 %1\$.1f초",
+    firstWordFormat = "첫 글자 %1\$.1f초",
     language = "언어",
     languageDetail = "English · 한국어 · 日本語",
     aiSection = "온디바이스 AI",
-    aiDetail = "llama.cpp가 이 폰에서 모델을 실행합니다. 첫 질문에 불러오고 AI를 끄면 내려놓습니다.",
+    aiDetail = "llama.cpp가 이 폰에서 모델을 실행합니다. 첫 답이 빨리 나오게 채팅을 열 때 미리 불러오고, AI를 끄거나 앱을 나가고 5분이 지나면 내려놓습니다. 폰이 따뜻하거나 절전 모드이거나 남은 메모리가 적으면 질문할 때 불러옵니다.",
     webSection = "웹 접근",
     webDetail = "에이전트의 DuckDuckGo 조회입니다. 검색어만 기기를 떠납니다. 검색어는 AI가 노트를 읽고 만들기 때문에 노트에 있던 단어가 들어갈 수 있습니다.",
     modelsSection = "모델",
@@ -376,7 +398,9 @@ private val KO = Strings(
     modelPacked = "압축",
     modelPackedDetail = "Bonsai 2 4B. 4B 모델을 2B만 한 크기로 줄였어요. 아는 건 원래 4B보다 적어요.",
     modelSmart = "똑똑하게",
-    modelSmartDetail = "Qwen3.5 4B. 셋 중 답이 가장 좋고, 가장 느리고 따뜻해요.",
+    modelSmartDetail = "Qwen3.5 4B. 여기서 답이 가장 좋고, 가장 느리고 따뜻해요.",
+    modelTiny = "비교용",
+    modelTinyDetail = "Bonsai 2 2B. 가장 작지만, 아는 게 빠르게보다 적어요. 비교해 보는 용도로만 두었어요.",
     useModel = "쓰기",
     lowMemory = "남은 메모리가 적어요. 다른 앱을 닫고 쓰세요. 느리거나 멈출 수 있어요.",
     modelShop = "모델 상점",
@@ -485,10 +509,13 @@ private val JA = Strings(
     fastOn = "高速モード オン · 一、二文、ウェブ検索なし",
     fastOff = "高速モード オフ · 通常の回答、ウェブ検索あり",
     costFormat = "読み %1\$dトークン %2\$.1f秒 · 書き 毎秒%3\$.1fトークン",
+    loadFormat = "読み込み %1\$.1f秒",
+    loadedAheadFormat = "先に読み込み %1\$.1f秒",
+    firstWordFormat = "最初の文字 %1\$.1f秒",
     language = "言語",
     languageDetail = "English · 한국어 · 日本語",
     aiSection = "オンデバイス AI",
-    aiDetail = "llama.cpp がこの端末でモデルを実行します。最初の質問で読み込み、AI オフで解放します。",
+    aiDetail = "llama.cpp がこの端末でモデルを実行します。最初の回答が早く出るようにチャットを開くと先に読み込み、AI オフか、アプリを離れて5分たつと解放します。端末が熱いとき、省電力モードのとき、空きメモリが少ないときは、質問のときに読み込みます。",
     webSection = "ウェブアクセス",
     webDetail = "エージェントの DuckDuckGo 検索です。端末を出るのは検索語だけです。検索語は AI がノートを読んで作るため、ノートの言葉が含まれることがあります。",
     modelsSection = "モデル",
@@ -507,7 +534,9 @@ private val JA = Strings(
     modelPacked = "圧縮",
     modelPackedDetail = "Bonsai 2 4B。4Bモデルを2Bほどの大きさに縮めました。知識は元の4Bより少なめです。",
     modelSmart = "賢さ重視",
-    modelSmartDetail = "Qwen3.5 4B。三つの中で答えが最も良く、最も遅く温まります。",
+    modelSmartDetail = "Qwen3.5 4B。ここでは答えが最も良く、最も遅く温まります。",
+    modelTiny = "比較用",
+    modelTinyDetail = "Bonsai 2 2B。いちばん小さく、知識は「速さ重視」より少なめです。比べるためだけに置いています。",
     useModel = "使う",
     lowMemory = "空きメモリが少なめです。ほかのアプリを閉じてから使ってください。遅くなったり止まることがあります。",
     modelShop = "モデルショップ",

@@ -67,8 +67,8 @@ class CpuProfileTest {
 
     @Test
     fun `reading takes four threads and writing three`() {
-        assertEquals(ThreadPlan(read = 4, write = 3), CpuProfile.threads(cores = 8, fastCores = 6))
-        assertEquals(ThreadPlan(read = 4, write = 3), CpuProfile.threads(cores = 10, fastCores = 6))
+        assertEquals(ThreadPlan(read = 6, write = 3), CpuProfile.threads(cores = 8, fastCores = 6))
+        assertEquals(ThreadPlan(read = 6, write = 3), CpuProfile.threads(cores = 10, fastCores = 6))
         // Unknown cores: one stays with the screen.
         assertEquals(ThreadPlan(read = 3, write = 3), CpuProfile.threads(cores = 4, fastCores = 0))
         // Two fast cores: a third thread would wait on a slow one.
@@ -78,10 +78,12 @@ class CpuProfileTest {
 
     @Test
     fun `a hot phone gets fewer threads`() {
-        val cool = CpuProfile.threads(8, 6, thermalStatus = 1)
+        val cool = CpuProfile.threads(8, 6, thermalStatus = CpuProfile.THERMAL_NONE)
+        val light = CpuProfile.threads(8, 6, thermalStatus = CpuProfile.THERMAL_LIGHT)
         val warm = CpuProfile.threads(8, 6, thermalStatus = CpuProfile.THERMAL_MODERATE)
         val hot = CpuProfile.threads(8, 6, thermalStatus = CpuProfile.THERMAL_SEVERE)
-        assertEquals(ThreadPlan(4, 3), cool)
+        assertEquals(ThreadPlan(6, 3), cool)
+        assertEquals(ThreadPlan(4, 3), light)
         assertEquals(ThreadPlan(3, 2), warm)
         assertEquals(ThreadPlan(2, 2), hot)
         assertEquals(hot, CpuProfile.threads(8, 6, thermalStatus = 6))

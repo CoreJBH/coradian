@@ -53,16 +53,21 @@ A vault of plain Markdown files, plus a local agent that can read them.
   ran hot, and turned a small model's answers into repeated tokens. The engine is
   built three times and the phone gets the build for its processor: the dot-product and
   matrix instructions of newer phones do most of the work where they exist. It reads
-  with up to four threads and writes with up to three, on the fast cores only, and with
+  with up to six threads and writes with up to three, on the fast cores only, and with
   fewer when Android says the phone is getting hot. It also keeps what it has read: the
   next question reads the new part of the chat, not all of it. The line under an answer
-  says how long reading took and how fast it wrote. Nothing is loaded until you ask the
-  first question, and `AI OFF` frees it again — 0 MB of model memory while you are only
-  reading notes.
+  says how long loading, the first word and reading took, and how fast it wrote.
+* **Ready before you ask.** The model is loaded while the chat is on the screen, by several
+  threads at once, and what it has read of the app's own rules is kept in the cache
+  directory (rules only, never a note), so that the first question does not wait for
+  either. It goes when you turn on `AI OFF`, five minutes after you leave the app, or
+  sooner when Android runs short of memory. A warm phone, battery saver or little free
+  memory puts loading off until you ask (`Preload.kt`).
 * **Three models to choose from**, in Settings: Qwen3.5 2B for quick answers, Qwen3.5 4B for
   the best ones, and Bonsai 2 4B, the 4B with every weight brought down to -1, 0 or 1, in a
   file the size of the 2B. The engine has its own code for such weights on phones with the
   matrix instructions (`ggml-cpu/repack.cpp`, checked by `tools/ternary_kernel_test.cpp`).
+  Bonsai 2 2B stands last in the list, for comparison only: it knows less than the 2B.
 * **`Fast` mode.** One tap in the chat bar (the `⚡ Fast` capsule) trades the full answer
   for a quicker one: the reply is capped at 384 tokens with a one-or-two-sentence
   instruction, the vault excerpt shrinks to a short page, and the DuckDuckGo lookup is

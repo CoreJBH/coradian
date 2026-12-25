@@ -105,11 +105,14 @@ class ModelCatalogTest {
     }
 
     @Test
-    fun `three models to choose from, each its own download`() {
+    fun `three models to choose from, and one to compare with`() {
         val choices = ModelCatalog.Choice.entries.map { it.candidate }
-        assertEquals(ModelCatalog.curated(), choices)
-        assertEquals(3, choices.map { it.repoId }.distinct().size)
-        assertEquals(listOf(2.0, 4.0, 4.0), choices.map { it.paramsBillions })
+        assertEquals(4, choices.map { it.repoId }.distinct().size)
+        assertEquals(listOf(2.0, 4.0, 4.0, 2.0), choices.map { it.paramsBillions })
+        // Bonsai 2B knows less than the 2B it was made from: never recommended.
+        assertEquals(choices.dropLast(1), ModelCatalog.curated())
+        assertTrue(ModelCatalog.forComparison(ModelCatalog.Choice.TINY.candidate.fileName))
+        assertEquals(1, choices.count { ModelCatalog.forComparison(it.fileName) })
         // The only packing of Bonsai that llama.cpp itself can run.
         assertEquals("Q2_0", ModelCatalog.Choice.COMPRESSED.candidate.quant)
     }
@@ -117,8 +120,11 @@ class ModelCatalogTest {
     @Test
     fun `Bonsai stands first only where its code is fast`() {
         assertEquals(ModelCatalog.Choice.COMPRESSED, ModelCatalog.Choice.shown(matrix = true).first())
-        assertEquals(ModelCatalog.Choice.COMPRESSED, ModelCatalog.Choice.shown(matrix = false).last())
-        listOf(true, false).forEach { assertEquals(3, ModelCatalog.Choice.shown(it).toSet().size) }
+        assertEquals(ModelCatalog.Choice.COMPRESSED, ModelCatalog.Choice.shown(matrix = false)[2])
+        listOf(true, false).forEach {
+            assertEquals(4, ModelCatalog.Choice.shown(it).toSet().size)
+            assertEquals(ModelCatalog.Choice.TINY, ModelCatalog.Choice.shown(it).last())
+        }
     }
 
     @Test

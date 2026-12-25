@@ -199,20 +199,23 @@ object ModelCatalog {
 
     /** The three models a person is asked to choose from, lightest first. */
     enum class Choice(val candidate: ModelCandidate) {
-        QUICK(QWEN_2B), COMPRESSED(BONSAI_4B), SMART(QWEN_4B);
+        QUICK(QWEN_2B), COMPRESSED(BONSAI_4B), SMART(QWEN_4B),
+
+        /** Knows less than [QUICK]. Here to be compared, never taken or recommended by the app. */
+        TINY(BONSAI_2B);
 
         companion object {
             /**
              * The order they are shown in. Bonsai stands first, where the processor has the
              * [matrix] instructions its code is written for; elsewhere it is the slowest of
-             * the three to read a question, and stands last.
+             * the three to read a question. What is there for comparison only stands last.
              */
             fun shown(matrix: Boolean): List<Choice> =
-                if (matrix) listOf(COMPRESSED, QUICK, SMART) else listOf(QUICK, SMART, COMPRESSED)
+                if (matrix) listOf(COMPRESSED, QUICK, SMART, TINY) else listOf(QUICK, SMART, COMPRESSED, TINY)
         }
     }
 
-    fun curated(): List<ModelCandidate> = Choice.entries.map { it.candidate }
+    fun curated(): List<ModelCandidate> = Choice.entries.filter { it != Choice.TINY }.map { it.candidate }
 
     /**
      * True when [candidate] can be loaded without pushing the phone to its limit. The file
@@ -222,7 +225,7 @@ object ModelCatalog {
         availableBytes >= candidate.sizeBytes + ROOM_BESIDE_MODEL
 
     /** The chat window, the saved reading states and the app itself. */
-    private const val ROOM_BESIDE_MODEL = 700L * 1024 * 1024
+    const val ROOM_BESIDE_MODEL = 700L * 1024 * 1024
 
     private val QWEN_2B: ModelCandidate
         get() = ModelCandidate(
@@ -249,6 +252,20 @@ object ModelCatalog {
             languages = setOf("multilingual"),
             tags = listOf("gguf", "qwen", "conversational")
         )
+
+    /** The same done to Qwen3.5-2B. PrismML's MMLU-Redux: 67.6, where the 2B itself has 79.4. */
+    private val BONSAI_2B: ModelCandidate
+        get() = ModelCandidate(
+            repoId = "prism-ml/Ternary-Bonsai-2-2B-gguf",
+            fileName = "Ternary-Bonsai-2-2B-Q2_0.gguf",
+            sizeBytes = 550_000_000L,
+            lastModified = 1_792_022_400L,
+            languages = setOf("multilingual"),
+            tags = listOf("gguf", "qwen", "conversational")
+        )
+
+    /** A model the app offers for comparison and never picks by itself. */
+    fun forComparison(fileName: String): Boolean = fileName == Choice.TINY.candidate.fileName
 
     private val QWEN_4B: ModelCandidate
         get() = ModelCandidate(

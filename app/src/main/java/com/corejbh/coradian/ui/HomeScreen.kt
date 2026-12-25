@@ -408,6 +408,7 @@ private fun AssistantBlock(entry: ChatEntry, state: CoradianUiState) {
                 Text(
                     listOfNotNull(
                         "${(elapsed / 100.0).toInt() / 10.0}s",
+                        entry.timing?.let(state.strings::answerTiming),
                         entry.cost?.let(state.strings::answerCost),
                         state.modelName ?: "on-device"
                     ).joinToString(" · "),
