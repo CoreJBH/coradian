@@ -110,6 +110,8 @@ class AiEngine(
     private var loadMillis: Long? = null
     private var loadedAhead = false
 
+    private val mark = PreloadMark(File(context.noBackupFilesDir, PRELOAD_MARK))
+
     fun isLoaded(): Boolean = slot.handle != 0L
 
     fun loadedModelName(): String? = slot.loadedPath?.let { File(it).name }
@@ -157,6 +159,7 @@ class AiEngine(
      */
     suspend fun prepare(language: AppLanguage, webEnabled: Boolean, fast: Boolean) = slot.turn {
         if (slot.interrupted) return@turn
+        if (!withContext(Dispatchers.IO) { mark.begin() }) return@turn
         preparing = true
         try {
             val phone = phone()
@@ -167,6 +170,7 @@ class AiEngine(
             if (!slot.interrupted && Preload.mayRead(phone)) readRules(language, webAllowed(webEnabled, fast), fast)
         } finally {
             preparing = false
+            mark.end()
         }
     }
 
@@ -500,6 +504,8 @@ class AiEngine(
             }
         }
 
+        // The model loads and writes on this phone, so it may be loaded ahead (again).
+        if (final.isNotBlank()) mark.end()
         val timing = AnswerTiming(
             loadMillis = loaded,
             loadedAhead = loadedAhead,
@@ -618,6 +624,7 @@ class AiEngine(
 
         /** Below the cache directory. It holds what was read of the app's own rules, never a note. */
         const val STATE_DIRECTORY = "rules"
+        const val PRELOAD_MARK = "loading-ahead"
 
         /** Hits the search hands over; at most [VaultContext.MAX_NOTES] are shown. */
         const val SEARCH_LIMIT = 12

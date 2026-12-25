@@ -63,4 +63,18 @@ class PreloadTest {
         assertEquals(setOf("1.state", "4.state", "5.state"), states.list()!!.toSet())
         Preload.tidy(null, null)
     }
+
+    @Test
+    fun `a load ahead that never ended is not tried again until an answer worked`() {
+        val file = File(folder.root, "deep/mark")
+        assertTrue(PreloadMark(file).begin())
+        // The app ended here. This is the next start.
+        val next = PreloadMark(file)
+        assertFalse(next.begin())
+        assertFalse(next.begin())
+        next.end()
+        assertTrue(next.begin())
+        next.end()
+        assertFalse(file.exists())
+    }
 }
