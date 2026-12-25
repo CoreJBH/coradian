@@ -740,7 +740,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
                 reasoning
             )
             val sampling = Sampling.forModel(architecture).copy(temperature = 0.3f)
-            val out = LlamaBridge.generate(handle, prompt, 0, SUMMARY_TOKENS, sampling, object : LlamaBridge.TokenSink {
+            val out = LlamaBridge.generate(handle, prompt, 0, SUMMARY_TOKENS, sampling, "", object : LlamaBridge.TokenSink {
                 override fun onToken(piece: String): Boolean = true
             })
             out.takeUnless { it.startsWith("\u0001") }?.let { ThinkFilter.strip(it) }?.trim()?.ifBlank { null }

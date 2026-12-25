@@ -18,9 +18,10 @@ data class ToolCall(
 }
 
 /**
- * The one protocol the agent speaks.
+ * Reads the calls a model writes.
  *
- * A model cannot call a function, so the app asks it to write the call in a tag:
+ * A model cannot call a function, so the app asks it to write the call in a tag, in one of
+ * the two forms of [ToolFormat]. Both are read here, whichever was asked for. The app's own:
  *
  * ```
  * <tool>{"name":"search_notes","args":{"query":"meeting"}}</tool>
@@ -40,13 +41,17 @@ object ToolCallParser {
 
     /** Everything the model said before its first tool tag. */
     fun textBeforeTool(text: String): String {
-        val index = text.indexOf(OPEN)
+        val index = opening(text)
         return (if (index < 0) text else text.substring(0, index)).trim()
     }
 
     /** True once a complete call has arrived, so streaming can stop there. */
     fun hasCompleteCall(text: String): Boolean =
         text.contains(OPEN) && text.contains(CLOSE) && text.indexOf(CLOSE) > text.indexOf(OPEN)
+
+    /** Where the first call starts, in either form, or -1. */
+    fun opening(text: String): Int =
+        ToolFormat.entries.map { text.indexOf(it.open) }.filter { it >= 0 }.minOrNull() ?: -1
 
     fun isAllowed(name: String): Boolean = name in TOOL_NAMES
 
@@ -59,6 +64,7 @@ object ToolCallParser {
      * models emit them).
      */
     fun parse(text: String): ToolCall? {
+        parseQwen(text)?.let { return it }
         val open = text.indexOf(OPEN)
         if (open < 0) return null
         val close = text.indexOf(CLOSE, open)
@@ -67,6 +73,24 @@ object ToolCallParser {
         if (body.isEmpty()) return null
         return parseBody(body)
     }
+
+    /** `<tool_call><function=name><parameter=key>value</parameter></function></tool_call>`. */
+    private fun parseQwen(text: String): ToolCall? {
+        val body = QWEN_CALL.find(text)?.groupValues?.get(1) ?: return null
+        val function = QWEN_FUNCTION.find(body)
+            // The older Qwen3 form is JSON inside the same tag.
+            ?: return parseBody(body.trim())
+        val name = function.groupValues[1].trim()
+        if (!isAllowed(name)) return null
+        val arguments = QWEN_PARAMETER.findAll(function.groupValues[2]).associate { match ->
+            match.groupValues[1].trim() to match.groupValues[2].removePrefix("\n").removeSuffix("\n")
+        }
+        return ToolCall(name, arguments, body.trim())
+    }
+
+    private val QWEN_CALL = Regex("<tool_call>([\\s\\S]*?)</tool_call>")
+    private val QWEN_FUNCTION = Regex("<function=([^>\\n]+)>([\\s\\S]*)</function>")
+    private val QWEN_PARAMETER = Regex("<parameter=([^>\\n]+)>([\\s\\S]*?)</parameter>")
 
     fun parseBody(body: String): ToolCall? {
         val json = try {
@@ -109,7 +133,7 @@ object ToolCallParser {
 
     /** Removes every tool tag, for a transcript that should not show them. */
     fun stripCalls(text: String): String =
-        text.replace(Regex("$OPEN[\\s\\S]*?$CLOSE"), "").trim()
+        text.replace(Regex("$OPEN[\\s\\S]*?$CLOSE"), "").replace(QWEN_CALL, "").trim()
 
     fun describe(call: ToolCall): String = buildString {
         append(call.name)

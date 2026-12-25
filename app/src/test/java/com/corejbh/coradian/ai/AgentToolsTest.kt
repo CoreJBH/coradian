@@ -210,7 +210,28 @@ class AgentToolsTest {
     fun `a long note is truncated before it reaches the model`() {
         val vault = FakeVault(listOf(note("big.md", "Big", "x".repeat(20_000))))
         val result = tools(vault).execute(ToolCall("read_note", mapOf("path" to "big.md")))
-        assertTrue(result.text.contains("truncated"))
-        assertTrue(result.text.length < 20_000)
+        assertTrue(result.text.endsWith(NotePassage.GAP))
+        assertTrue(result.text.length < 3_000)
+    }
+
+    @Test
+    fun `a long note is read where the question is answered`() {
+        val body = "아침 회의에서 일정만 확인했다.\n\n".repeat(400) + "## 결정\n\n계약금은 320만원으로 확정했다."
+        val tools = AgentTools(FakeVault(listOf(note("big.md", "Big", body))), webEnabled = { false }, question = "계약금 얼마야?")
+        val result = tools.execute(ToolCall("read_note", mapOf("path" to "big.md")))
+        assertTrue(result.text.contains("320만원"))
+    }
+
+    @Test
+    fun `the same call is not made twice`() {
+        val vault = FakeVault(listOf(note("a.md", "A", "우유")))
+        val tools = tools(vault)
+        val call = ToolCall("append_note", mapOf("path" to "a.md", "content" to "달걀"))
+        assertTrue(tools.execute(call).ok)
+        val again = tools.execute(call.copy(raw = "written differently"))
+        assertFalse(again.ok)
+        assertTrue(again.text.contains("already made this call"))
+        assertEquals(1, vault.saved)
+        assertTrue(tools.execute(ToolCall("append_note", mapOf("path" to "a.md", "content" to "빵"))).ok)
     }
 }
