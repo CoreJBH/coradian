@@ -28,7 +28,7 @@ choose which AI answers. No one has tried this version on a phone yet.**
 
 **3. It understands more of the question** (`Clock.kt`, `NoteSearch.kt`, `AgentTools.kt`)
 
-- It knows the day, so "내일" and "지난주" mean something, and it sees when a note was changed.
+- It knows the day, so "내일" and "다음 주 화요일" mean something, and it sees when a note was changed.
 - A rare word in your question counts more than a common one when notes are searched.
 - A question that goes on from the one before is looked up with that one.
 - A greeting no longer brings up notes.
