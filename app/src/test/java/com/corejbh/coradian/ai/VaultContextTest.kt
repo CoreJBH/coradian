@@ -108,4 +108,11 @@ class VaultContextTest {
         assertTrue(names.length <= VaultContext.MAX_TITLE_CHARS + 40)
         assertTrue(names.contains("more)"))
     }
+
+    @Test
+    fun `the newest notes come first and say when they were written`() {
+        val dated = listOf(note("a.md", "a", modified = 1), note("b.md", "b", modified = 3), note("c.md", "c", modified = 2))
+        val names = (VaultContext.build("어제 뭐 적었지", emptyList(), dated) { "day ${it.modifiedAt}" } as VaultContext.NoMatch).names
+        assertEquals("b.md (day 3), c.md (day 2), a.md (day 1)", names)
+    }
 }

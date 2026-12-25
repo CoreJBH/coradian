@@ -74,7 +74,7 @@ object Prompt {
      */
     fun question(
         question: String,
-        today: String,
+        now: String,
         noteCount: Int,
         folderCount: Int,
         vault: VaultContext = VaultContext.EmptyVault,
@@ -92,13 +92,14 @@ object Prompt {
             }
             is VaultContext.NoMatch -> {
                 appendLine("No note shares words with the question.")
-                if (vault.names.isNotEmpty()) appendLine("Notes in the vault: ${vault.names}")
+                if (vault.names.isNotEmpty()) appendLine("Newest notes in the vault: ${vault.names}")
                 appendLine("- If it is a general question or small talk, just answer it from what you know.")
                 appendLine(
                     "- If it is about the user's own things, and one of these names could be it, call read_note. " +
                         "Otherwise try search_notes once with another word for it, then say you did not find it."
                 )
             }
+            VaultContext.SmallTalk -> appendLine("This is small talk. Reply warmly in one short sentence.")
             VaultContext.EmptyVault -> appendLine("The vault has no notes yet. Answer from what you know.")
         }
         if (document != null) {
@@ -107,7 +108,8 @@ object Prompt {
             appendLine(document)
         }
         appendLine()
-        appendLine("Today is $today. The vault holds $noteCount notes in $folderCount folders.")
+        appendLine(now)
+        if (vault != VaultContext.SmallTalk) appendLine("The vault holds $noteCount notes in $folderCount folders.")
         appendLine()
         append(QUESTION_HEADER).append('\n').append(question)
     }

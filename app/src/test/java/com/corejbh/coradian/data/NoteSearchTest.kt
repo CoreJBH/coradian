@@ -123,7 +123,7 @@ class NoteSearchTest {
 
     @Test
     fun `a question that points back is told from one that stands alone`() {
-        listOf("그럼 그건 언제야?", "그거 얼마야", "언제야?", "그럼 장소는?", "when is that?").forEach {
+        listOf("그럼 그건 언제야?", "그거 얼마야", "언제야?", "그럼 장소는?", "when is that?", "더 자세히 알려줘", "그래서?").forEach {
             assertTrue(it, NoteSearch.goesOn(it))
         }
         listOf("회사 비밀번호좀", "제주 여행 언제야?", "비트코인이 뭐야", "왜곡 보정 방법", "", "milk and eggs").forEach {
@@ -137,5 +137,36 @@ class NoteSearchTest {
         // A search for that word alone still looks for it, and a word that only starts alike stays.
         assertEquals(1, NoteSearch.parse("언제").terms.size)
         assertEquals(1, NoteSearch.parse("왜곡").terms.size)
+    }
+
+    private fun vault(vararg bodies: Pair<String, String>, others: Int = 40): List<Note> =
+        bodies.map { (path, body) -> Note(path, path.removeSuffix(".md"), body, 0L, body.length.toLong()) } +
+            (1..others).map { Note("일기/$it.md", "$it", "오늘 회사에서 회의하고 저녁에 운동했다. 날씨는 맑았다.", 0L, 40L) }
+
+    private fun best(notes: List<Note>, question: String): NoteHit? = NoteSearch.rank(notes, question, 3).firstOrNull()
+
+    @Test
+    fun `one telling word is enough in a chatty question`() {
+        val notes = vault("전화.md" to "엄마랑 통화했다. 김장은 11월 셋째 주에 하기로 함.", "차.md" to "엔진오일 교체 6만 2천 km")
+        val hit = best(notes, "지난주에 엄마랑 통화한 내용 뭐였지?")!!
+        assertEquals("전화.md", hit.note.path)
+        assertTrue("${hit.score}", hit.score >= 250.0)
+        assertEquals("차.md", best(notes, "나 엔진오일 언제 갈았더라")!!.note.path)
+    }
+
+    @Test
+    fun `a word that is in every note is not evidence`() {
+        val notes = vault("장보기.md" to "우유, 달걀")
+        listOf("오늘 점심 뭐 먹을까", "오늘 서울 미세먼지 어때").forEach {
+            assertTrue("$it: ${best(notes, it)}", (best(notes, it)?.score ?: 0.0) < 250.0)
+        }
+    }
+
+    @Test
+    fun `small talk is told from a question`() {
+        listOf("안녕", "ㅎㅇ", "고마워!", "ㅋㅋㅋ", "네 감사합니다", "thank you").forEach { assertTrue(it, NoteSearch.smallTalk(it)) }
+        listOf("하이킹 코스", "그래서?", "네이버 비밀번호", "안녕 회의록 보여줘", "", "응급실 번호").forEach {
+            assertFalse(it, NoteSearch.smallTalk(it))
+        }
     }
 }
