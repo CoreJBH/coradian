@@ -188,6 +188,7 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                         onToggleWeb = viewModel::setWebEnabled,
                         onOpenShop = { route = "models" },
                         onUnload = viewModel::unloadModel,
+                        onMeasure = viewModel::measureSpeed,
                         onDownload = viewModel::downloadModel,
                         onSelectModel = viewModel::selectModel,
                         onTranscribe = { voiceLauncher.launch(arrayOf("audio/*")) },

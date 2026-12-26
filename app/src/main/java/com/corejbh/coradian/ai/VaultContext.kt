@@ -2,6 +2,7 @@ package com.corejbh.coradian.ai
 
 import com.corejbh.coradian.data.Note
 import com.corejbh.coradian.data.NoteHit
+import com.corejbh.coradian.data.NoteSearch
 
 /**
  * What the vault knows about the question, looked up before the model writes a word.
@@ -20,25 +21,29 @@ sealed interface VaultContext {
     /** Notes that share words with the question, each cut to the part that does. */
     data class Found(val notes: String) : VaultContext
 
-    /** Nothing matched. The names may still tell the model what a word search cannot. */
+    /** Nothing matched. Asked about the notes themselves, the names say what a word search cannot. */
     data class NoMatch(val names: String) : VaultContext
 
-    /** A greeting or a thank-you: the notes have nothing to do with it. */
-    data object SmallTalk : VaultContext
+    /** Nothing matched, and the question does not ask for notes: there is nothing to say. */
+    data object Nothing : VaultContext
 
     /** There are no notes at all. */
     data object EmptyVault : VaultContext
 
     companion object {
 
-        /** Characters of note text offered for one question. */
-        const val DEFAULT_BUDGET = 2400
+        /**
+         * Characters of note text offered for one question. A phone reads about forty of them
+         * in a second (measured: 33 tokens, with Qwen3.5 2B), and the person can open the note
+         * itself long before that. The model can still read all of it with `read_note`.
+         */
+        const val DEFAULT_BUDGET = 600
 
         /** Notes whose text is shown. */
         const val MAX_NOTES = 3
 
         /** Names listed when nothing matched. */
-        const val MAX_TITLES = 30
+        const val MAX_TITLES = 10
 
         /**
          * Below this score a hit is not evidence. It keeps a single shared word
@@ -50,13 +55,13 @@ sealed interface VaultContext {
         const val MAX_NOTE_CHARS = 1600
 
         /** Less than this of a note is not worth showing; fewer notes are shown instead. */
-        const val MIN_NOTE_CHARS = 300
+        const val MIN_NOTE_CHARS = 200
 
         /** Stands under the names when there was no room for the text. */
         const val NAMES_ONLY = "(Too long to show here. Call read_note with one of these paths.)"
 
         /** Names listed as a hint, at most this many characters of them. */
-        const val MAX_TITLE_CHARS = 600
+        const val MAX_TITLE_CHARS = 250
 
         /**
          * [query] is what [hits] were looked up with; it also decides which part is shown.
@@ -71,7 +76,10 @@ sealed interface VaultContext {
         ): VaultContext {
             if (notes.isEmpty()) return EmptyVault
             val matched = evidence(hits)
-            if (matched.isEmpty()) return NoMatch(names(notes, minOf(MAX_TITLE_CHARS, budgetChars), written))
+            if (matched.isEmpty()) {
+                // Names help a question about notes, and only make every other one wait.
+                return if (NoteSearch.aboutNotes(query)) NoMatch(names(notes, MAX_TITLE_CHARS, written)) else Nothing
+            }
             if (budgetChars < MIN_NOTE_CHARS) {
                 // No room for text, but they did match: say which, and how to see them.
                 return Found(matched.take(MAX_NOTES).joinToString("\n") { "### ${it.note.path}" } + "\n" + NAMES_ONLY)

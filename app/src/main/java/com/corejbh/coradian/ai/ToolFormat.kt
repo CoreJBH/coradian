@@ -22,41 +22,39 @@ enum class ToolFormat(val open: String, val close: String) {
     /** One tool: what it does, and its parameters; the ones after [required] may be left out. */
     data class Tool(val name: String, val does: String, val parameters: List<Pair<String, String>>, val required: Int)
 
-    /** The part of the instructions that says which tools there are and how to call one. */
-    fun instructions(webEnabled: Boolean): String = when (this) {
+    /**
+     * The part of the rules that says which tools there are and how to call one. The web is
+     * not in it, because it comes and goes with a switch; see [web].
+     */
+    fun instructions(): String = when (this) {
         TAG -> buildString {
             appendLine("You can use these tools. To call one, write exactly one tag and nothing after it:")
             appendLine("<tool>{\"name\":\"TOOL\",\"args\":{...}}</tool>")
-            appendLine()
-            appendLine("search_notes {\"query\":\"words\"} — find notes by title or content.")
-            appendLine("read_note {\"path\":\"folder/name.md\"} — read one note.")
-            appendLine("create_note {\"title\":\"...\",\"content\":\"...\",\"folder\":\"optional\"} — write a new note.")
-            appendLine("append_note {\"path\":\"...\",\"content\":\"...\"} — add to an existing note.")
-            append(
-                "web_search {\"query\":\"words\"} — search the web. " +
-                    if (webEnabled) "Available now." else "Unavailable: web is off, so answer without it."
-            )
-        }
+            LOCAL.forEach { appendLine(signature(it)) }
+        }.trimEnd()
         QWEN -> buildString {
             appendLine("# Tools")
             appendLine()
-            appendLine("You have access to the following functions:")
-            appendLine()
             appendLine("<tools>")
-            offered(webEnabled).forEach { appendLine(json(it)) }
+            LOCAL.forEach { appendLine(json(it)) }
             appendLine("</tools>")
             appendLine()
-            appendLine("If you choose to call a function ONLY reply in the following format with NO suffix:")
-            appendLine()
+            appendLine("To call a function, reply ONLY in this form, with nothing after it:")
             appendLine("<tool_call>")
-            appendLine("<function=example_function_name>")
-            appendLine("<parameter=example_parameter_1>")
-            appendLine("value_1")
+            appendLine("<function=search_notes>")
+            appendLine("<parameter=query>")
+            appendLine("words")
             appendLine("</parameter>")
             appendLine("</function>")
-            appendLine("</tool_call>")
-            append(if (webEnabled) "" else "\nweb_search is unavailable: web is off, so answer without it.")
-        }.trimEnd()
+            append("</tool_call>")
+        }
+    }
+
+    /** One line on the web, under the rules. */
+    fun web(enabled: Boolean): String = when {
+        !enabled -> "The web is off: there is no web_search, so answer without it."
+        this == TAG -> "One more tool: " + signature(WEB)
+        else -> "One more function: " + json(WEB)
     }
 
     /** What a tool gave back, as the model expects to read it: the role, and the text. */
@@ -110,17 +108,22 @@ enum class ToolFormat(val open: String, val close: String) {
             Tool("web_search", "Search the web.", listOf("query" to "a few words to look for"), 1)
         )
 
-        private fun offered(webEnabled: Boolean) = TOOLS.filter { webEnabled || it.name != "web_search" }
+        private val WEB = TOOLS.first { it.name == "web_search" }
+        private val LOCAL = TOOLS - WEB
+
+        private fun offered(webEnabled: Boolean) = if (webEnabled) TOOLS else LOCAL
+
+        private fun signature(tool: Tool): String = tool.name +
+            tool.parameters.joinToString(",", " {", "}") { (key, does) -> "\"$key\":\"$does\"" } + " - ${tool.does}"
 
         private fun rule(tool: String) = tool.replace('_', '-')
 
+        /** Short on purpose: the kinds are all text, and the grammar knows what is required. */
         private fun json(tool: Tool): String {
-            val properties = tool.parameters.joinToString(", ") { (key, does) ->
-                "\"$key\": {\"type\": \"string\", \"description\": \"$does\"}"
+            val parameters = tool.parameters.withIndex().joinToString(", ") { (index, parameter) ->
+                "\"${parameter.first}\": \"${parameter.second}${if (index < tool.required) "" else ", optional"}\""
             }
-            val required = tool.parameters.take(tool.required).joinToString(", ") { "\"${it.first}\"" }
-            return "{\"type\": \"function\", \"function\": {\"name\": \"${tool.name}\", \"description\": \"${tool.does}\", " +
-                "\"parameters\": {\"type\": \"object\", \"properties\": {$properties}, \"required\": [$required]}}}"
+            return "{\"name\": \"${tool.name}\", \"description\": \"${tool.does}\", \"parameters\": {$parameters}}"
         }
     }
 }

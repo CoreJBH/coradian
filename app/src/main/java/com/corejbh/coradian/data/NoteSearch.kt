@@ -96,6 +96,21 @@ object NoteSearch {
         }
     }
 
+    /** Words that mean the notes themselves: `어제 쓴 메모 뭐 있어`. */
+    private val NOTE_WORDS = listOf(
+        "노트", "메모", "적은", "적어", "적었", "썼", "써둔", "써놓", "보관함", "폴더", "일기", "기록", "저장",
+        "note", "memo", "vault", "folder", "wrote", "written", "ノート", "メモ", "フォルダ", "書いた"
+    )
+
+    /** True when [question] asks for or about notes, not only for something one may hold. */
+    fun aboutNotes(question: String): Boolean = NOTE_WORDS.any { question.contains(it, ignoreCase = true) }
+
+    /**
+     * True when [message] has nothing in it that a note could be found by: a greeting, a
+     * nod, or a single letter. `마` stands inside a word of nearly every note.
+     */
+    fun nothingToFind(message: String): Boolean = smallTalk(message) || squash(message).length < 2
+
     private fun asks(word: String): Boolean =
         (ASKING + ABOUT_NOTES).any { if (it.length == 1) word == it else word.startsWith(it) }
 

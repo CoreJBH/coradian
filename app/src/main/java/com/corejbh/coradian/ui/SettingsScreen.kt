@@ -60,6 +60,7 @@ fun SettingsScreen(
     onToggleWeb: (Boolean) -> Unit,
     onOpenShop: () -> Unit,
     onUnload: () -> Unit,
+    onMeasure: () -> Unit,
     onDownload: (ModelCandidate) -> Unit,
     onSelectModel: (String) -> Unit,
     onTranscribe: () -> Unit,
@@ -120,6 +121,10 @@ fun SettingsScreen(
             ) {
                 Action(strings.modelShop, onOpenShop)
                 if (state.modelName != null) Action(strings.unload, onUnload)
+                if (state.modelName != null && BuildConfig.VERSION_NAME.endsWith("-preview")) Action(strings.measureSpeed, onMeasure)
+            }
+            state.speedLines.forEach { line ->
+                Text(line, style = MetaStyle.copy(fontSize = 11.sp), color = Ink.Muted, modifier = Modifier.padding(vertical = 2.dp))
             }
 
             Section(strings.webSection, strings.webDetail)

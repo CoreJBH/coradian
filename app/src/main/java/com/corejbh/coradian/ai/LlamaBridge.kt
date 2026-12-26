@@ -87,17 +87,20 @@ object LlamaBridge {
         )
 
     /**
-     * Reads the [rules] that open every prompt, so that a question finds them read.
+     * Reads [text], the front of the next prompt, so that a question finds it read.
      *
-     * [state] is the file they are kept in between two starts of the app. Reading them
-     * takes seconds, and putting them back takes a moment.
+     * [stable] is the part of it that is the same every day, and [state] the file what was
+     * read of that part is kept in between two starts of the app. Reading it takes seconds,
+     * and putting it back takes a moment. Without [mayRead] it is only put back.
      */
-    fun warm(handle: Long, rules: String, state: File?): Warmth =
-        if (handle == 0L || rules.isEmpty()) Warmth.FAILED
-        else Warmth.entries.getOrElse(nativeWarm(handle, rules, state?.absolutePath.orEmpty())) { Warmth.FAILED }
+    fun readAhead(handle: Long, text: String, stable: String, state: File?, mayRead: Boolean): Warmth =
+        if (handle == 0L || text.isEmpty()) Warmth.FAILED
+        else Warmth.entries.getOrElse(
+            nativeReadAhead(handle, text, stable, state?.absolutePath.orEmpty(), mayRead)
+        ) { Warmth.FAILED }
 
-    /** How the rules came to stand in the context; the order is the engine's. */
-    enum class Warmth { FAILED, STANDING, RESTORED, READ }
+    /** How [readAhead] went; the order is the engine's. FOLLOWED: only what comes after the rules was read. */
+    enum class Warmth { FAILED, STANDING, RESTORED, READ, FOLLOWED }
 
     /**
      * Writes an answer to [prompt].
@@ -171,7 +174,13 @@ object LlamaBridge {
         contents: Array<String>,
         addAssistant: Boolean
     ): String
-    private external fun nativeWarm(handle: Long, rules: String, state: String): Int
+    private external fun nativeReadAhead(
+        handle: Long,
+        text: String,
+        stable: String,
+        state: String,
+        mayRead: Boolean
+    ): Int
     private external fun nativeGenerate(
         handle: Long,
         prompt: String,
@@ -221,7 +230,13 @@ data class AnswerTiming(
     val loadMillis: Long?,
     val loadedAhead: Boolean,
     /** From the question to the first word on the screen, a load in between included. */
-    val firstWordMillis: Long?
+    val firstWordMillis: Long?,
+    /** The part of that which was neither loading nor reading the question. */
+    val waitedMillis: Long = 0,
+    /** Why the model was not loaded ahead, when this answer had to load it. */
+    val notAhead: Preload.Reason? = null,
+    val threads: CpuProfile.ThreadPlan? = null,
+    val thermalStatus: Int = CpuProfile.THERMAL_NONE
 )
 
 /**
@@ -259,7 +274,7 @@ object NativeLoader {
         }
     }
 
-    const val COARDIAN_ABI = 10
+    const val COARDIAN_ABI = 11
 
     private fun load(name: String): Boolean = try {
         System.loadLibrary(name)

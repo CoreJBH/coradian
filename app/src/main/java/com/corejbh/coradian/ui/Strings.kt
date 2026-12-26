@@ -2,6 +2,8 @@ package com.corejbh.coradian.ui
 
 import com.corejbh.coradian.ai.AnswerCost
 import com.corejbh.coradian.ai.AnswerTiming
+import com.corejbh.coradian.ai.CpuProfile
+import com.corejbh.coradian.ai.Preload
 import com.corejbh.coradian.data.AppLanguage
 import java.util.Locale
 
@@ -87,6 +89,12 @@ data class Strings(
     val loadFormat: String,
     val loadedAheadFormat: String,
     val firstWordFormat: String,
+    val waitedFormat: String,
+    val notAheadHot: String,
+    val notAheadMemory: String,
+    val foundNotes: String,
+    val phoneWarm: String,
+    val measureSpeed: String,
     // settings
     val language: String,
     val languageDetail: String,
@@ -163,14 +171,24 @@ data class Strings(
     fun answerCost(cost: AnswerCost): String =
         String.format(Locale.US, costFormat, cost.readTokens, cost.readSeconds, cost.writtenPerSecond)
 
-    /** Loading, when this answer is the first after it, and the wait for the first word. */
+    /** Every part of the wait, the ones that took no time left out. */
     fun answerTiming(timing: AnswerTiming): String? = listOfNotNull(
         timing.loadMillis?.let {
-            String.format(Locale.US, if (timing.loadedAhead) loadedAheadFormat else loadFormat, it / 1000.0)
+            val load = String.format(Locale.US, if (timing.loadedAhead) loadedAheadFormat else loadFormat, it / 1000.0)
+            when (timing.notAhead) {
+                Preload.Reason.HOT -> "$load ($notAheadHot)"
+                Preload.Reason.LOW_MEMORY -> "$load ($notAheadMemory)"
+                else -> load
+            }
         },
-        timing.firstWordMillis?.let { String.format(Locale.US, firstWordFormat, it / 1000.0) }
+        timing.waitedMillis.takeIf { it >= SHOWN_WAIT_MILLIS }?.let { String.format(Locale.US, waitedFormat, it / 1000.0) },
+        timing.firstWordMillis?.let { String.format(Locale.US, firstWordFormat, it / 1000.0) },
+        phoneWarm.takeIf { timing.thermalStatus >= CpuProfile.THERMAL_MODERATE }
     ).joinToString(" · ").ifEmpty { null }
 }
+
+/** A wait shorter than this rounds to nothing. */
+private const val SHOWN_WAIT_MILLIS = 50L
 
 private val EN = Strings(
     code = "en",
@@ -240,10 +258,16 @@ private val EN = Strings(
     loadFormat = "loaded in %1\$.1fs",
     loadedAheadFormat = "loaded ahead in %1\$.1fs",
     firstWordFormat = "first word %1\$.1fs",
+    waitedFormat = "waited %1\$.1fs",
+    notAheadHot = "the phone was hot",
+    notAheadMemory = "little memory was free",
+    foundNotes = "Notes with these words",
+    phoneWarm = "phone is warm",
+    measureSpeed = "Measure speed",
     language = "Language",
     languageDetail = "English · 한국어 · 日本語",
     aiSection = "On-device AI",
-    aiDetail = "llama.cpp runs the model on this phone. It loads when the chat opens, so that the first answer comes sooner, and unloads with AI OFF or five minutes after you leave the app. A warm phone, battery saver or little free memory puts loading off until you ask.",
+    aiDetail = "llama.cpp runs the model on this phone. It loads when the chat opens, so that the first answer comes sooner, and unloads with AI OFF or five minutes after you leave the app. A hot phone or little free memory puts loading off until you ask.",
     webSection = "Web access",
     webDetail = "DuckDuckGo lookups for the agent. Only the search text leaves the phone. The AI writes it after reading your notes, so a word from a note can end up in it.",
     modelsSection = "Models",
@@ -376,10 +400,16 @@ private val KO = Strings(
     loadFormat = "불러오기 %1\$.1f초",
     loadedAheadFormat = "미리 불러오기 %1\$.1f초",
     firstWordFormat = "첫 글자 %1\$.1f초",
+    waitedFormat = "기다림 %1\$.1f초",
+    notAheadHot = "폰이 뜨거워 미리 못 함",
+    notAheadMemory = "메모리가 적어 미리 못 함",
+    foundNotes = "같은 말이 있는 노트",
+    phoneWarm = "폰이 따뜻함",
+    measureSpeed = "속도 재기",
     language = "언어",
     languageDetail = "English · 한국어 · 日本語",
     aiSection = "온디바이스 AI",
-    aiDetail = "llama.cpp가 이 폰에서 모델을 실행합니다. 첫 답이 빨리 나오게 채팅을 열 때 미리 불러오고, AI를 끄거나 앱을 나가고 5분이 지나면 내려놓습니다. 폰이 따뜻하거나 절전 모드이거나 남은 메모리가 적으면 질문할 때 불러옵니다.",
+    aiDetail = "llama.cpp가 이 폰에서 모델을 실행합니다. 첫 답이 빨리 나오게 채팅을 열 때 미리 불러오고, AI를 끄거나 앱을 나가고 5분이 지나면 내려놓습니다. 폰이 뜨겁거나 남은 메모리가 적으면 질문할 때 불러옵니다.",
     webSection = "웹 접근",
     webDetail = "에이전트의 DuckDuckGo 조회입니다. 검색어만 기기를 떠납니다. 검색어는 AI가 노트를 읽고 만들기 때문에 노트에 있던 단어가 들어갈 수 있습니다.",
     modelsSection = "모델",
@@ -512,10 +542,16 @@ private val JA = Strings(
     loadFormat = "読み込み %1\$.1f秒",
     loadedAheadFormat = "先に読み込み %1\$.1f秒",
     firstWordFormat = "最初の文字 %1\$.1f秒",
+    waitedFormat = "待ち %1\$.1f秒",
+    notAheadHot = "端末が熱く先に読めず",
+    notAheadMemory = "空きメモリ不足で先に読めず",
+    foundNotes = "同じ言葉のあるノート",
+    phoneWarm = "端末が熱め",
+    measureSpeed = "速さを測る",
     language = "言語",
     languageDetail = "English · 한국어 · 日本語",
     aiSection = "オンデバイス AI",
-    aiDetail = "llama.cpp がこの端末でモデルを実行します。最初の回答が早く出るようにチャットを開くと先に読み込み、AI オフか、アプリを離れて5分たつと解放します。端末が熱いとき、省電力モードのとき、空きメモリが少ないときは、質問のときに読み込みます。",
+    aiDetail = "llama.cpp がこの端末でモデルを実行します。最初の回答が早く出るようにチャットを開くと先に読み込み、AI オフか、アプリを離れて5分たつと解放します。端末が熱いときや空きメモリが少ないときは、質問のときに読み込みます。",
     webSection = "ウェブアクセス",
     webDetail = "エージェントの DuckDuckGo 検索です。端末を出るのは検索語だけです。検索語は AI がノートを読んで作るため、ノートの言葉が含まれることがあります。",
     modelsSection = "モデル",

@@ -530,6 +530,7 @@ bool recall(Session * session, const std::vector<llama_token> & tokens, const st
             static_cast<llama_pos>(tokens.size()) - 1) return refuse();
     session->read = tokens;
     session->intact = true;
+    session->checkpoints.clear();
     save_checkpoint(session, Checkpoint::Kind::STABLE);
     return true;
 }
@@ -957,13 +958,16 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeReadAhead(JNIEnv * env, jobject, 
         int how = 4;
         const size_t kept = rewind_to_shared(session, tokens);
         if (front.empty() && kept == 0 && may_read != JNI_TRUE) return 0;
-        if (kept < front.size()) {
-            const std::string path = to_string(env, state);
-            session->checkpoints.clear();
+        const std::string path = to_string(env, state);
+        if (kept == front.size() && kept > 0) {
+            // Read as the end of something longer; from now on it has a file of its own.
+            if (!path.empty() && access(path.c_str(), F_OK) != 0) remember(session, front, path);
+        } else if (kept < front.size()) {
             if (recall(session, front, path)) {
                 how = 2;
             } else {
                 if (may_read != JNI_TRUE) return 0;
+                session->checkpoints.clear();
                 forget(session);
                 if (read_rest(session, front, 0, 0) != Reading::DONE) return 0;
                 save_checkpoint(session, Checkpoint::Kind::STABLE);
