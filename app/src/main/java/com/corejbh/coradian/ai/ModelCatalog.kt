@@ -206,12 +206,13 @@ object ModelCatalog {
 
         companion object {
             /**
-             * The order they are shown in. Bonsai stands first, where the processor has the
-             * [matrix] instructions its code is written for; elsewhere it is the slowest of
-             * the three to read a question. What is there for comparison only stands last.
+             * The order they are shown in. The quick one stands first: on a phone it read a
+             * question almost twice as fast as Bonsai 4B. Bonsai comes next where the processor
+             * has the [matrix] instructions its code is written for; elsewhere it is the
+             * slowest of the three. What is there for comparison only stands last.
              */
             fun shown(matrix: Boolean): List<Choice> =
-                if (matrix) listOf(COMPRESSED, QUICK, SMART, TINY) else listOf(QUICK, SMART, COMPRESSED, TINY)
+                if (matrix) listOf(QUICK, COMPRESSED, SMART, TINY) else listOf(QUICK, SMART, COMPRESSED, TINY)
         }
     }
 
@@ -266,6 +267,18 @@ object ModelCatalog {
 
     /** A model the app offers for comparison and never picks by itself. */
     fun forComparison(fileName: String): Boolean = fileName == Choice.TINY.candidate.fileName
+
+    /**
+     * Which of the downloaded [fileNames] answers when none was chosen, or the chosen one is
+     * gone: the quick one if it is there. A model someone chose is never replaced by this.
+     */
+    fun unlessChosen(fileNames: List<String>): String? = fileNames.minByOrNull {
+        when {
+            it == DEFAULT_FILE -> 0
+            forComparison(it) -> 2
+            else -> 1
+        }
+    }
 
     private val QWEN_4B: ModelCandidate
         get() = ModelCandidate(

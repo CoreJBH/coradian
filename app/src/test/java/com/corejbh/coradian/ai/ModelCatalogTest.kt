@@ -118,13 +118,23 @@ class ModelCatalogTest {
     }
 
     @Test
-    fun `Bonsai stands first only where its code is fast`() {
-        assertEquals(ModelCatalog.Choice.COMPRESSED, ModelCatalog.Choice.shown(matrix = true).first())
+    fun `the quick one stands first, and Bonsai next only where its code is fast`() {
+        assertEquals(ModelCatalog.Choice.COMPRESSED, ModelCatalog.Choice.shown(matrix = true)[1])
         assertEquals(ModelCatalog.Choice.COMPRESSED, ModelCatalog.Choice.shown(matrix = false)[2])
         listOf(true, false).forEach {
             assertEquals(4, ModelCatalog.Choice.shown(it).toSet().size)
+            assertEquals(ModelCatalog.Choice.QUICK, ModelCatalog.Choice.shown(it).first())
             assertEquals(ModelCatalog.Choice.TINY, ModelCatalog.Choice.shown(it).last())
         }
+    }
+
+    @Test
+    fun `without a choice the quick one answers, and the one to compare with only alone`() {
+        val (quick, packed, _, tiny) = ModelCatalog.Choice.entries.map { it.candidate.fileName }
+        assertEquals(quick, ModelCatalog.unlessChosen(listOf(tiny, packed, quick)))
+        assertEquals(packed, ModelCatalog.unlessChosen(listOf(tiny, packed)))
+        assertEquals(tiny, ModelCatalog.unlessChosen(listOf(tiny)))
+        assertNull(ModelCatalog.unlessChosen(emptyList()))
     }
 
     @Test

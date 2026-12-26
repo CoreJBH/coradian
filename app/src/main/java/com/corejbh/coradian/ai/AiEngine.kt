@@ -503,8 +503,7 @@ class AiEngine(
         }
         val conversation = built.toMutableList()
         // The question as the model gets it, with the notes in front of it. Everything
-        // before it will stand in the next prompt unchanged; it will not, because the
-        // notes belong to this question only.
+        // before it stands in the context already.
         val asked = built.lastOrNull { it.role == "user" }
 
         val usedTools = ArrayList<String>()
