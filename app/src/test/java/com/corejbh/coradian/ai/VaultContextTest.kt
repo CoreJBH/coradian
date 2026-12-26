@@ -43,13 +43,15 @@ class VaultContextTest {
 
     @Test
     fun `a weak hit is not evidence`() {
-        val context = build("측정", listOf(NoteHit(speed, VaultContext.MIN_SCORE - 1)))
+        val context = build("측정 메모 있어?", listOf(NoteHit(speed, VaultContext.MIN_SCORE - 1)))
         assertTrue((context as VaultContext.NoMatch).names.contains("메모/장보기.md"))
     }
 
     @Test
     fun `no hits is a no match and not an empty search result`() {
-        val context = build("비트코인이 뭐야", emptyList())
+        // Only a question about notes is told their names. Any other one waits for nothing.
+        assertEquals(VaultContext.Nothing, build("비트코인이 뭐야", emptyList()))
+        val context = build("비트코인 메모 있어?", emptyList())
         assertTrue((context as VaultContext.NoMatch).names.contains("업무/음속측정기 사용법.md"))
     }
 
@@ -104,7 +106,7 @@ class VaultContextTest {
     @Test
     fun `the listing is capped`() {
         val many = (1..80).map { note("메모/노트 $it.md", "노트 $it") }
-        val names = (build("없는 말", emptyList(), vault = many) as VaultContext.NoMatch).names
+        val names = (build("없는 노트", emptyList(), vault = many) as VaultContext.NoMatch).names
         assertTrue(names.length <= VaultContext.MAX_TITLE_CHARS + 40)
         assertTrue(names.contains("more)"))
     }

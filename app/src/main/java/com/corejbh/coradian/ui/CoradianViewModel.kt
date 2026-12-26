@@ -61,6 +61,10 @@ data class ChatEntry(
     /** What the answer cost the engine, for the line under it. */
     val cost: AnswerCost? = null,
     val timing: AnswerTiming? = null,
+    /** Notes that share words with the question, there before the first word is. */
+    val found: List<String> = emptyList(),
+    /** The model that wrote this answer. */
+    val model: String? = null,
     val failed: Boolean = false
 )
 
@@ -100,6 +104,8 @@ data class CoradianUiState(
     val voice: VoiceState = VoiceState(),
     val busy: Boolean = false,
     val documentsAttached: Int = 0,
+    /** What [CoradianViewModel.measureSpeed] found, line by line; empty before. */
+    val speedLines: List<String> = emptyList(),
     /** Folder path -> note file names in the order the user dragged them into. */
     val noteOrder: Map<String, List<String>> = emptyMap(),
     /** Parent folder path -> folder names, likewise dragged into place. */
@@ -320,6 +326,8 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         settings.language = language
         settings.languageChosen = true
         _state.update { it.copy(language = language) }
+        // Another language has other rules.
+        engine.stopPreparing()
         prepareModel()
     }
 
@@ -369,21 +377,21 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * Loads the model and has it read the rules, ahead of the question ([AiEngine.prepare]).
      *
-     * Also called when the rules have changed, as with `Fast`: what is being read then is
-     * stopped, because nobody will need it. A question that is being answered is left
-     * alone; it reads the new rules at the next one.
+     * Also called after each answer and when a switch like `Fast` has changed a line under
+     * the rules. A question that is being answered is left alone; this comes after it.
      */
-    private fun prepareModel() {
+    private fun prepareModel(delayMillis: Long = PREPARE_DELAY_MILLIS) {
         val now = _state.value
         if (!now.aiEnabled || now.assistantBusy || now.voice.running || heldBack) return
+        // What the engine is reading goes on: the rules are the same for every chat and
+        // switch, and stopping would only begin them again.
         prepareJob?.cancel()
-        engine.stopPreparing()
         prepareJob = viewModelScope.launch {
             // Two taps in a row, or the first frames of the app, come before this.
-            delay(PREPARE_DELAY_MILLIS)
+            delay(delayMillis)
             val state = _state.value
             if (!state.aiEnabled || state.assistantBusy || state.voice.running) return@launch
-            engine.prepare(state.language, state.webEnabled, state.fastMode)
+            engine.prepare(state.language, state.webEnabled, state.fastMode, told(state.chat))
         }
     }
 
@@ -429,6 +437,8 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         _state.update {
             it.copy(chat = emptyList(), status = AiStatus.IDLE, activeTool = null, documentsAttached = 0)
         }
+        // The rules stay, the chat goes.
+        prepareModel()
     }
 
     fun attachDocument(uri: Uri) {
@@ -475,14 +485,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
             text = Attachment.join(trimmed, document)
         )
         val answerId = nextEntryId++
-        val history = _state.value.chat
-            .filter { it.role == ChatRole.USER || (it.role == ChatRole.ASSISTANT && !it.failed) }
-            .map { entry ->
-                AiMessage(
-                    role = if (entry.role == ChatRole.USER) "user" else "assistant",
-                    content = entry.text
-                )
-            } + AiMessage("user", userEntry.text)
+        val history = told(_state.value.chat) + AiMessage("user", userEntry.text)
 
         _state.update {
             it.copy(
@@ -498,6 +501,11 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** The chat as the model is told it: questions and answers, without tools and failures. */
+    private fun told(chat: List<ChatEntry>): List<AiMessage> = chat
+        .filter { it.role == ChatRole.USER || (it.role == ChatRole.ASSISTANT && !it.failed) }
+        .map { AiMessage(if (it.role == ChatRole.USER) "user" else "assistant", it.text) }
+
     private fun onAiEvent(answerId: Long, event: AiEvent) {
         when (event) {
             AiEvent.LoadingModel -> {
@@ -509,6 +517,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             }
+            is AiEvent.NotesFound -> updateEntry(answerId) { it.copy(found = event.paths) }
             AiEvent.Reading -> _state.update {
                 it.copy(status = AiStatus.THINKING, modelName = engine.loadedModelName() ?: it.modelName)
             }
@@ -560,7 +569,8 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
                         thinking = false,
                         elapsedMillis = event.elapsedMillis,
                         cost = event.cost,
-                        timing = event.timing
+                        timing = event.timing,
+                        model = event.model
                     )
                 }
                 _state.update {
@@ -570,6 +580,9 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
                         modelName = engine.loadedModelName() ?: it.modelName
                     )
                 }
+                // The next question should find this answer read. It nearly always is, so
+                // this takes a moment; after a very short prompt or a cut it takes longer.
+                prepareModel(delayMillis = 0L)
             }
             is AiEvent.Failed -> {
                 val strings = _state.value.strings
@@ -703,6 +716,21 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         refreshInstalledModels()
         _state.update { it.copy(modelName = settings.llamaModel) }
         prepareModel()
+    }
+
+    /** Measures reading and writing with each number of cores. Offered in the preview build. */
+    fun measureSpeed() {
+        if (_state.value.assistantBusy || !_state.value.aiEnabled) return
+        prepareJob?.cancel()
+        _state.update { it.copy(speedLines = emptyList(), status = AiStatus.LOADING) }
+        answerJob = viewModelScope.launch {
+            try {
+                engine.measure { line -> _state.update { it.copy(speedLines = it.speedLines + line) } }
+            } finally {
+                _state.update { it.copy(status = AiStatus.IDLE) }
+            }
+            prepareModel()
+        }
     }
 
     fun unloadModel() {

@@ -109,7 +109,7 @@ fun HomeScreen(
             } else if (state.chat.isEmpty()) {
                 Hero(state, typeWelcome = typeWelcome, onWelcomeTyped = onWelcomeTyped)
             } else {
-                ChatList(state = state)
+                ChatList(state = state, onOpenPath = { path -> state.notes.firstOrNull { it.path == path }?.let(onOpenNote) })
             }
         }
 
@@ -342,7 +342,7 @@ private fun Typewriter(
 }
 
 @Composable
-private fun ChatList(state: CoradianUiState) {
+private fun ChatList(state: CoradianUiState, onOpenPath: (String) -> Unit) {
     val listState = rememberLazyListState()
     // Following the streaming answer is keyed to a coarse step, not to every
     // character: a scroll per token made the list re-measure ~30 times a second
@@ -361,7 +361,7 @@ private fun ChatList(state: CoradianUiState) {
         items(state.chat, key = { it.id }) { entry ->
             when (entry.role) {
                 ChatRole.USER -> UserBubble(entry)
-                ChatRole.ASSISTANT -> AssistantBlock(entry, state)
+                ChatRole.ASSISTANT -> AssistantBlock(entry, state, onOpenPath)
                 ChatRole.TOOL -> ToolLine(entry, state)
             }
         }
@@ -386,8 +386,9 @@ private fun UserBubble(entry: ChatEntry) {
 }
 
 @Composable
-private fun AssistantBlock(entry: ChatEntry, state: CoradianUiState) {
+private fun AssistantBlock(entry: ChatEntry, state: CoradianUiState, onOpenPath: (String) -> Unit) {
     Column(Modifier.fillMaxWidth()) {
+        if (entry.found.isNotEmpty()) FoundNotes(entry.found, state, onOpenPath)
         if (entry.streaming && entry.text.isBlank()) {
             // The model has the question and has not said anything yet: the
             // mark turns here instead of three dots, and nothing of the raw
@@ -410,7 +411,7 @@ private fun AssistantBlock(entry: ChatEntry, state: CoradianUiState) {
                         "${(elapsed / 100.0).toInt() / 10.0}s",
                         entry.timing?.let(state.strings::answerTiming),
                         entry.cost?.let(state.strings::answerCost),
-                        state.modelName ?: "on-device"
+                        entry.model ?: state.modelName ?: "on-device"
                     ).joinToString(" · "),
                     style = MetaStyle.copy(fontSize = 9.sp),
                     color = Ink.Dim
@@ -418,6 +419,22 @@ private fun AssistantBlock(entry: ChatEntry, state: CoradianUiState) {
             }
         }
     }
+}
+
+/** What the search found, at once: opening the note is often quicker than any answer. */
+@Composable
+private fun FoundNotes(paths: List<String>, state: CoradianUiState, onOpenPath: (String) -> Unit) {
+    Text(state.strings.foundNotes, style = MetaStyle.copy(fontSize = 10.sp), color = Ink.Dim)
+    paths.forEach { path ->
+        Text(
+            path.removeSuffix(".md"),
+            modifier = Modifier.fillMaxWidth().clickable { onOpenPath(path) }.padding(vertical = 6.dp),
+            style = TextStyle(fontSize = 13.sp, lineHeight = 18.sp),
+            color = Ink.CyanDeep,
+            maxLines = 1
+        )
+    }
+    Spacer(Modifier.height(8.dp))
 }
 
 @Composable

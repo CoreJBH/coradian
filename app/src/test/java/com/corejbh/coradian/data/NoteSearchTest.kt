@@ -169,4 +169,18 @@ class NoteSearchTest {
             assertFalse(it, NoteSearch.smallTalk(it))
         }
     }
+
+    @Test
+    fun `a single letter finds nothing, a short word does`() {
+        // "마" stands inside a word of nearly every note.
+        listOf("마", "ㅋㅋ", "안녕", "?", "").forEach { assertTrue(it, NoteSearch.nothingToFind(it)) }
+        listOf("집세", "마트", "AI").forEach { assertFalse(it, NoteSearch.nothingToFind(it)) }
+    }
+
+    @Test
+    fun `a question about the notes is told from one they may answer`() {
+        assertTrue(NoteSearch.aboutNotes("어제 쓴 메모 뭐 있어"))
+        assertTrue(NoteSearch.aboutNotes("what did I wrote yesterday"))
+        assertFalse(NoteSearch.aboutNotes("비트코인이 뭐야"))
+    }
 }

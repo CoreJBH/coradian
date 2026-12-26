@@ -17,21 +17,21 @@ class PreloadTest {
 
     private val gb = 1024L * 1024 * 1024
     private val model = ModelCatalog.Choice.COMPRESSED.candidate.sizeBytes
-    private val fine = Preload.Phone(CpuProfile.THERMAL_NONE, powerSave = false, availableBytes = 4 * gb, lowMemory = false)
+    private val fine = Preload.Phone(CpuProfile.THERMAL_NONE, availableBytes = 4 * gb, lowMemory = false)
 
     @Test
-    fun `a phone that is fine loads ahead`() {
-        assertTrue(Preload.allowed(fine, model))
-        assertTrue(Preload.allowed(fine.copy(thermalStatus = CpuProfile.THERMAL_LIGHT), model))
+    fun `a phone that is fine, or only warm, loads ahead`() {
+        assertNull(Preload.against(fine, model))
+        // Two questions in a row make a phone warm. The third must not wait for that.
+        assertNull(Preload.against(fine.copy(thermalStatus = CpuProfile.THERMAL_MODERATE), model))
     }
 
     @Test
-    fun `heat, battery saver and little memory put it off until the question`() {
-        assertFalse(Preload.allowed(fine.copy(thermalStatus = CpuProfile.THERMAL_MODERATE), model))
-        assertFalse(Preload.allowed(fine.copy(powerSave = true), model))
-        assertFalse(Preload.allowed(fine.copy(lowMemory = true), model))
-        assertFalse(Preload.allowed(fine.copy(availableBytes = model + 1), model))
-        assertFalse("no model", Preload.allowed(fine, 0L))
+    fun `a hot phone and little memory put it off, and say so`() {
+        assertEquals(Preload.Reason.HOT, Preload.against(fine.copy(thermalStatus = CpuProfile.THERMAL_SEVERE), model))
+        assertEquals(Preload.Reason.LOW_MEMORY, Preload.against(fine.copy(lowMemory = true), model))
+        assertEquals(Preload.Reason.LOW_MEMORY, Preload.against(fine.copy(availableBytes = model + 1), model))
+        assertEquals(Preload.Reason.NO_MODEL, Preload.against(fine, 0L))
         // In memory already, only the work counts.
         assertTrue(Preload.mayRead(fine.copy(availableBytes = 0L)))
         assertFalse(Preload.mayRead(fine.copy(thermalStatus = CpuProfile.THERMAL_SEVERE)))
@@ -57,10 +57,10 @@ class PreloadTest {
     @Test
     fun `only the newest states stay`() {
         val states = folder.newFolder("rules")
-        val files = (1..5).map { File(states, "$it.state").apply { writeText("s"); setLastModified(it * 10_000L) } }
+        val files = (1..6).map { File(states, "$it.state").apply { writeText("s"); setLastModified(it * 10_000L) } }
         // The oldest was just used, so it is not old any more.
         Preload.tidy(states, files[0], now = 100_000L)
-        assertEquals(setOf("1.state", "4.state", "5.state"), states.list()!!.toSet())
+        assertEquals(setOf("1.state", "4.state", "5.state", "6.state"), states.list()!!.toSet())
         Preload.tidy(null, null)
     }
 

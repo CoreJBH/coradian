@@ -5,14 +5,17 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.LocalDate
 
 class PromptTest {
 
-    private fun system(language: AppLanguage, web: Boolean = true) =
-        Prompt.system(language, webEnabled = web)
+    private val saturday = LocalDate.of(2026, 12, 26)
 
-    private fun question(vault: VaultContext = VaultContext.EmptyVault, document: String? = null) =
-        Prompt.question("음속측정기 사용법좀", "It is now 2026-12-09 (Wednesday), 09:05.", noteCount = 12, folderCount = 3, vault = vault, document = document)
+    private fun system(language: AppLanguage, web: Boolean = true) =
+        Prompt.system(language, webEnabled = web, today = saturday)
+
+    private fun question(vault: VaultContext = VaultContext.EmptyVault, document: String? = null, time: String = "") =
+        Prompt.question("음속측정기 사용법좀", vault, document, time)
 
     @Test
     fun `names all five tools`() {
@@ -31,8 +34,9 @@ class PromptTest {
 
     @Test
     fun `tells the model when web is unavailable`() {
-        assertTrue(system(AppLanguage.EN, web = false).contains("web is off"))
-        assertTrue(system(AppLanguage.EN, web = true).contains("Available now"))
+        assertTrue(system(AppLanguage.EN, web = false).contains("The web is off"))
+        assertFalse(system(AppLanguage.EN, web = false).contains("\"query\":\"a few words to look for\"} - Search the web"))
+        assertTrue(system(AppLanguage.EN, web = true).contains("One more tool: web_search"))
     }
 
     @Test
@@ -41,11 +45,16 @@ class PromptTest {
     }
 
     @Test
-    fun `carries the vault size and the date`() {
-        val prompt = question()
-        assertTrue(prompt.contains("12 notes"))
-        assertTrue(prompt.contains("3 folders"))
-        assertTrue(prompt.contains("2026-12-09"))
+    fun `the day stands under the rules, not in them`() {
+        val prompt = system(AppLanguage.EN)
+        assertTrue(prompt.contains("Today is 2026-12-26 (Saturday)"))
+        assertTrue(prompt.contains("Next week: Mon 12/28"))
+        ToolFormat.entries.forEach { format ->
+            listOf(true, false).forEach { switch ->
+                val whole = Prompt.system(AppLanguage.KO, webEnabled = switch, fast = switch, tools = format, today = saturday)
+                assertTrue(whole.startsWith(Prompt.rules(AppLanguage.KO, format)))
+            }
+        }
     }
 
     @Test
@@ -74,52 +83,61 @@ class PromptTest {
     }
 
     @Test
-    fun `the rules are the same for every question`() {
-        // They open the prompt. The engine keeps them only while they do not change.
+    fun `the rules are the same on every day and with every switch`() {
+        // They are read once and kept in a file. A date in them would throw that away.
         AppLanguage.entries.forEach { language ->
-            assertEquals(system(language), system(language))
-            assertFalse(system(language).contains("2026"))
-            assertFalse(system(language).contains("Today is"))
+            val rules = Prompt.rules(language)
+            assertEquals(rules, Prompt.rules(language))
+            assertFalse(rules.contains("Today is"))
+            assertFalse(rules.contains("FAST"))
+            assertFalse(rules.contains("The web is off"))
         }
     }
 
     @Test
-    fun `the page of notes travels with the question`() {
+    fun `a question that needs nothing is sent as it was typed`() {
+        // Each word more is read while the person waits.
+        listOf(VaultContext.Nothing, VaultContext.EmptyVault, VaultContext.NoMatch("")).forEach {
+            assertEquals("음속측정기 사용법좀", question(it))
+        }
+    }
+
+    @Test
+    fun `the notes come first and the question last`() {
         val prompt = question(VaultContext.Found("### 업무/음속측정기 사용법.md\n전원 버튼을 3초"))
         assertTrue(prompt.contains("업무/음속측정기 사용법.md"))
-        assertTrue(prompt.contains("answer from them"))
-        // Shared words are not proof: a general question may still be answered.
-        assertTrue(prompt.contains("answer it from what you know"))
-        // The notes come first and the question last.
         assertTrue(prompt.indexOf("전원 버튼을 3초") < prompt.indexOf(Prompt.QUESTION_HEADER))
         assertTrue(prompt.endsWith("음속측정기 사용법좀"))
+        // How to use them is the same for every question.
+        val rules = Prompt.rules(AppLanguage.EN)
+        assertTrue(rules.contains("answer from them"))
+        assertTrue(rules.contains("just answer from what you know"))
     }
 
     @Test
-    fun `a question no note matched is not told that notes were found`() {
+    fun `a question about notes that none matched gets their names`() {
         val prompt = question(VaultContext.NoMatch("메모/장보기.md, 메모/회의록.md"))
-        assertTrue(prompt.contains("No note shares words with the question"))
-        assertTrue(prompt.contains("answer it from what you know"))
+        assertTrue(prompt.contains("No note shares words with this"))
         assertTrue(prompt.contains("메모/장보기.md"))
-        assertFalse(prompt.contains("Notes from the vault that share words"))
         assertTrue(prompt.endsWith("음속측정기 사용법좀"))
     }
 
     @Test
-    fun `an attached document stands apart from the notes and before the question`() {
-        val prompt = question(VaultContext.NoMatch(""), document = "[계약서.pdf]\n보증금 500만원")
+    fun `an attached document and the hour stand before the question`() {
+        val prompt = question(VaultContext.Nothing, document = "[계약서.pdf]\n보증금 500만원", time = "It is now 09:22.")
         assertTrue(prompt.contains("attached this document"))
         assertTrue(prompt.indexOf("보증금 500만원") < prompt.indexOf(Prompt.QUESTION_HEADER))
+        assertTrue(prompt.contains("It is now 09:22."))
         assertTrue(prompt.endsWith("음속측정기 사용법좀"))
-        assertFalse(question().contains("attached this document"))
     }
 
     @Test
-    fun `small talk is not answered with a list of notes`() {
-        val prompt = question(VaultContext.SmallTalk)
-        assertTrue(prompt.contains("small talk"))
-        assertFalse(prompt.contains("vault"))
-        assertTrue(prompt.endsWith("음속측정기 사용법좀"))
+    fun `the brief kind is brief`() {
+        AppLanguage.entries.forEach {
+            val brief = Prompt.brief(it, saturday)
+            assertTrue(brief.length < 110)
+            assertTrue(brief.contains("2026-12-26"))
+        }
     }
 
     @Test

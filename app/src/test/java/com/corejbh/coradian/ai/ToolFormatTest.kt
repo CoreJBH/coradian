@@ -20,15 +20,17 @@ class ToolFormatTest {
     @Test
     fun `both forms name every tool`() {
         ToolFormat.entries.forEach { format ->
-            ToolCallParser.TOOL_NAMES.forEach { assertTrue(format.instructions(true).contains(it)) }
+            val offered = format.instructions() + format.web(true)
+            ToolCallParser.TOOL_NAMES.forEach { assertTrue(it, offered.contains(it)) }
         }
         assertEquals(ToolCallParser.TOOL_NAMES, ToolFormat.TOOLS.map { it.name })
     }
 
     @Test
     fun `without the web it is neither offered nor allowed by the grammar`() {
-        assertFalse(ToolFormat.QWEN.instructions(false).contains("\"web_search\""))
-        assertTrue(ToolFormat.QWEN.instructions(false).contains("web is off"))
+        ToolFormat.entries.forEach { assertFalse(it.instructions().contains("web_search")) }
+        assertTrue(ToolFormat.QWEN.web(false).contains("web is off"))
+        assertTrue(ToolFormat.QWEN.web(true).contains("\"web_search\""))
         assertFalse(ToolFormat.QWEN.grammar(false).contains("web-search"))
         assertTrue(ToolFormat.QWEN.grammar(true).contains("web-search"))
         assertEquals("", ToolFormat.TAG.grammar(true))

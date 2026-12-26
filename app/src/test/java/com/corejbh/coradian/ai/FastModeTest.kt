@@ -82,7 +82,7 @@ class FastModeTest {
         )
         assertTrue(fast.contains("FAST MODE"))
         assertTrue(fast.contains("one or two short sentences"))
-        assertTrue(fast.contains("web is off"))
+        assertTrue(fast.contains("The web is off"))
     }
 
     @Test

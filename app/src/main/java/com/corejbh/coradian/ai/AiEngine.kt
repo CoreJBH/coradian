@@ -18,11 +18,15 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.LocalDateTime
 import java.time.ZoneId
+import java.util.Locale
 
 /** What the UI is told while an answer is being produced. */
 sealed interface AiEvent {
     /** The model is being read off disk and put into memory. */
     data object LoadingModel : AiEvent
+
+    /** These notes share words with the question. They can be opened before there is an answer. */
+    data class NotesFound(val paths: List<String>) : AiEvent
 
     /** The model is there, and reads the question. */
     data object Reading : AiEvent
@@ -49,7 +53,9 @@ sealed interface AiEvent {
         val elapsedMillis: Long,
         val tools: List<String>,
         val cost: AnswerCost? = null,
-        val timing: AnswerTiming? = null
+        val timing: AnswerTiming? = null,
+        /** The file name of the model that answered. */
+        val model: String? = null
     ) : AiEvent
 
     data class Failed(val reason: Reason, val detail: String? = null) : AiEvent
@@ -110,6 +116,23 @@ class AiEngine(
     private var loadMillis: Long? = null
     private var loadedAhead = false
 
+    /** True while the rules or the day under them are read, the one long thing in [prepare]. */
+    @Volatile
+    private var readingRules = false
+
+    /** A question is waiting that does not need them. */
+    @Volatile
+    private var briefWaiting = false
+
+    /** A model that was just loaded has read nothing of the chat. */
+    private var newModel = false
+
+    /** Why the last [prepare] did not load the model, or null when it did. */
+    @Volatile
+    private var notAhead: Preload.Reason? = null
+
+    private val transcript = Transcript()
+
     private val mark = PreloadMark(File(context.noBackupFilesDir, PRELOAD_MARK))
 
     fun isLoaded(): Boolean = slot.handle != 0L
@@ -139,10 +162,8 @@ class AiEngine(
 
     private fun phone(): Preload.Phone {
         val memory = memory()
-        val power = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         return Preload.Phone(
             thermalStatus = thermalStatus(),
-            powerSave = power?.isPowerSaveMode == true,
             availableBytes = memory.availMem,
             lowMemory = memory.lowMemory
         )
@@ -151,23 +172,30 @@ class AiEngine(
     private fun activeModel(): File? = models.file(settings.llamaModel) ?: models.firstModel()
 
     /**
-     * Loads the model and reads the rules before there is a question, if the phone can
-     * spare it ([Preload]). A question that comes meanwhile waits for the rest of it, which
-     * it would have had to do itself.
+     * Makes everything ready that the next question will need: the model, the rules, the day
+     * and the chat so far ([history], as shown). What is left for the question is to be read
+     * itself, which is what an answer within a second takes.
      *
-     * A failure is not reported: the question that needs the model reports it.
+     * A question that comes meanwhile waits for the rest of it, which it would have had to do
+     * itself, except for one that can be answered without ([answer]). A failure is not
+     * reported: the question that needs the model reports it.
      */
-    suspend fun prepare(language: AppLanguage, webEnabled: Boolean, fast: Boolean) = slot.turn {
+    suspend fun prepare(language: AppLanguage, webEnabled: Boolean, fast: Boolean, history: List<AiMessage>) = slot.turn {
         if (slot.interrupted) return@turn
-        if (!withContext(Dispatchers.IO) { mark.begin() }) return@turn
+        if (!withContext(NonCancellable + Dispatchers.IO) { mark.begin() }) {
+            notAhead = Preload.Reason.FAILED_BEFORE
+            return@turn
+        }
         preparing = true
         try {
             val phone = phone()
             if (!isLoaded()) {
                 val size = withContext(Dispatchers.IO) { activeModel()?.length() ?: 0L }
-                if (!Preload.allowed(phone, size) || load(ahead = true) != null) return@turn
+                notAhead = Preload.against(phone, size)
+                if (notAhead != null || load(ahead = true) != null) return@turn
             }
-            if (!slot.interrupted && Preload.mayRead(phone)) readRules(language, webAllowed(webEnabled, fast), fast)
+            if (slot.interrupted || !Preload.mayRead(phone)) return@turn
+            readAhead(language, webAllowed(webEnabled, fast), fast, chat(turnsOf(history)), mayRead = true)
         } finally {
             preparing = false
             mark.end()
@@ -179,23 +207,77 @@ class AiEngine(
         if (preparing) slot.interrupt()
     }
 
-    /** Has the engine read the system message, or put back what it had read of it before. */
-    private suspend fun readRules(language: AppLanguage, webAllowed: Boolean, fast: Boolean) {
+    /**
+     * [shown] as the model has it. A long chat is cut, and so is one a new model would have
+     * to read from its beginning, notes and all.
+     */
+    private fun chat(shown: List<AiMessage>): List<AiMessage> {
+        if (newModel || countTokens(transcript.messages(shown, ::written)) > Transcript.LIMIT) transcript.cut(shown)
+        newModel = false
+        return transcript.messages(shown, ::written)
+    }
+
+    private fun turnsOf(history: List<AiMessage>) = history.filter { it.role == "user" || it.role == "assistant" }
+
+    private fun reasoning(): Boolean = ThinkingMode.reasons(inspectedArch, loadedModelName())
+
+    private fun written(answer: String): String = ThinkingMode.asWritten(answer, reasoning())
+
+    private fun countTokens(messages: List<AiMessage>): Int =
+        if (messages.isEmpty()) 0 else LlamaBridge.countTokens(slot.handle, PromptFit.render(messages))
+
+    /**
+     * Has the engine read the system message, [chat] and the words that open the next
+     * question, or put back what it had read of them before.
+     *
+     * @param mayRead whether the rules may be read from their first word, which takes seconds
+     * @return false when that would have been needed and was not allowed, or was stopped
+     */
+    private suspend fun readAhead(
+        language: AppLanguage,
+        webAllowed: Boolean,
+        fast: Boolean,
+        chat: List<AiMessage>,
+        mayRead: Boolean
+    ): Boolean {
         val handle = slot.handle
-        val model = slot.loadedPath?.let(::File) ?: return
-        if (handle == 0L) return
+        val model = slot.loadedPath?.let(::File) ?: return false
+        if (handle == 0L) return false
         LlamaBridge.setThreads(handle, CpuProfile.threadsNow(thermalStatus()))
-        withContext(Dispatchers.IO) {
-            val system = Prompt.system(language, webAllowed, fast, ToolFormat.forModel(inspectedArch))
-            val rules = LlamaBridge.formatChat(handle, listOf("system" to system), addAssistant = false)
+        return withContext(Dispatchers.IO) {
+            val format = ToolFormat.forModel(inspectedArch)
+            val rules = Prompt.rules(language, format)
+            val system = AiMessage("system", Prompt.system(language, webAllowed, fast, format))
+            // The template is asked for a question that is not there yet, and what stands
+            // before it is what can be read already.
+            val open = (listOf(system) + chat + AiMessage("user", NEXT_QUESTION)).map { it.role to it.content }
+            val text = LlamaBridge.formatChat(handle, open, addAssistant = false).substringBefore(NEXT_QUESTION)
+            val opening = LlamaBridge.formatChat(handle, open.take(1), addAssistant = false)
+            val at = opening.indexOf(rules)
+            val stable = if (at < 0) "" else opening.substring(0, at + rules.length)
             // The cache directory: the system may empty it, and then the rules are read again.
             val directory = File(context.cacheDir, STATE_DIRECTORY)
             val build = "${BuildConfig.VERSION_CODE} ${NativeLoader.COARDIAN_ABI} ${NativeLoader.engine} $CONTEXT_SIZE"
-            val file = Preload.stateFile(directory, model, rules, build)
-            when (LlamaBridge.warm(handle, rules, file)) {
-                LlamaBridge.Warmth.READ, LlamaBridge.Warmth.RESTORED -> Preload.tidy(directory, file)
-                else -> Unit
+            // Two files: one for the rules, which last as long as this version, and one for
+            // the rules with the day under them, which every start of today begins from.
+            val always = Preload.stateFile(directory, model, stable, build)
+            val todays = Preload.stateFile(directory, model, opening, build)
+            val failed = LlamaBridge.Warmth.FAILED
+            fun done(how: LlamaBridge.Warmth, file: File?): Boolean {
+                if (how == LlamaBridge.Warmth.RESTORED || how == LlamaBridge.Warmth.READ) Preload.tidy(directory, file)
+                return how != failed
             }
+            if (done(LlamaBridge.readAhead(handle, text, opening, todays, mayRead = false), todays)) return@withContext true
+            if (!mayRead || slot.interrupted || (preparing && briefWaiting)) return@withContext false
+            readingRules = true
+            try {
+                if (!done(LlamaBridge.readAhead(handle, opening, stable, always, mayRead = true), always)) {
+                    return@withContext false
+                }
+            } finally {
+                readingRules = false
+            }
+            LlamaBridge.readAhead(handle, text, opening, todays, mayRead = false) != failed
         }
     }
 
@@ -249,8 +331,46 @@ class AiEngine(
         }
         loadMillis = (System.nanoTime() - startedAt) / 1_000_000
         loadedAhead = ahead
+        newModel = true
         if (settings.llamaModel != file.name) settings.llamaModel = file.name
         return null
+    }
+
+    /**
+     * How fast this phone reads and writes with the loaded model, for each number of cores.
+     *
+     * Only a phone can say whether four cores or six are quicker: they wait for the slowest
+     * one at every step, and that one may be busy with the screen. Only the preview build
+     * offers this. It takes about a minute, and what was read before is gone afterwards.
+     */
+    suspend fun measure(onLine: (String) -> Unit) = slot.turn {
+        if (load() != null || slot.interrupted) return@turn
+        val handle = slot.handle
+        val most = CpuProfile.threadsNow(CpuProfile.THERMAL_NONE).read
+        val memory = memory()
+        onLine(
+            "${loadedModelName()} · ${NativeLoader.engine} · fast cores ${CpuProfile.fastCores} · " +
+                "free ${memory.availMem / 1_000_000} MB · heat ${thermalStatus()}"
+        )
+        withContext(Dispatchers.IO) {
+            for (threads in CpuProfile.MIN_THREADS..most) {
+                if (slot.interrupted) return@withContext
+                LlamaBridge.setThreads(handle, CpuProfile.ThreadPlan(threads, minOf(threads, most)))
+                // Another first word each time, so that nothing is there already.
+                val prompt = "$threads " + "The quick brown fox jumps over the lazy dog. ".repeat(MEASURED_SENTENCES)
+                val nothing = object : LlamaBridge.TokenSink {
+                    override fun onToken(piece: String): Boolean = !slot.interrupted
+                }
+                LlamaBridge.generate(handle, prompt, 0, MEASURED_WORDS, Sampling.forModel(inspectedArch), "", nothing)
+                val cost = LlamaBridge.lastCost(handle) ?: continue
+                onLine(
+                    String.format(
+                        Locale.US, "%d: read %.1f/s, write %.1f/s, heat %d",
+                        threads, cost.readTokens / cost.readSeconds.coerceAtLeast(0.001), cost.writtenPerSecond, thermalStatus()
+                    )
+                )
+            }
+        }
     }
 
     /**
@@ -281,31 +401,63 @@ class AiEngine(
         onEvent: (AiEvent) -> Unit
     ) {
         val askedAt = System.nanoTime()
+        val turns = turnsOf(history)
+        // Look into the vault before anything else, also before the model is there. A small
+        // model does not reliably decide to search, so the note is put in front of it; and
+        // the person can open it at once, long before the model has read it.
+        val questions = turns.filter { it.role == "user" }.map { Attachment.split(it.content).question }
+        // Both walk every note on disk and score it, so they stay off the main thread.
+        val (snapshot, lookup) = withContext(Dispatchers.Default) {
+            val snapshot = vault.snapshot()
+            snapshot to search(questions, snapshot.notes)
+        }
+        VaultContext.evidence(lookup.hits).take(VaultContext.MAX_NOTES).map { it.note.path }
+            .takeIf { it.isNotEmpty() }?.let { onEvent(AiEvent.NotesFound(it)) }
+
+        // The rules are being read from their first word, which takes many seconds. A short
+        // word that needs none of them does not wait for that; they are read after it.
+        val chatty = turns.size == 1 && canBeBrief(turns.last().content, lookup)
+        briefWaiting = chatty
+        if (chatty && readingRules) stopPreparing()
+
         // Say "loading the model" only when there is a model to load: once it is there
         // the wait is reading, and the chat line says thinking. Said before the turn
         // begins, because a load that [prepare] has begun is what it may be waiting for.
         if (!isLoaded()) onEvent(AiEvent.LoadingModel)
-        slot.turn { answerNow(askedAt, history, language, webEnabled, fast, onEvent) }
+        slot.turn { answerNow(askedAt, turns, snapshot, lookup, chatty, language, webEnabled, fast, onEvent) }
+    }
+
+    /** True for a short word that needs neither the notes nor a tool. */
+    private fun canBeBrief(message: String, lookup: Lookup): Boolean {
+        val asked = Attachment.split(message)
+        return asked.document == null && lookup.hits.isEmpty() && asked.question.length <= BRIEF_QUESTION &&
+            !NoteSearch.aboutNotes(asked.question)
     }
 
     private suspend fun answerNow(
         askedAt: Long,
-        history: List<AiMessage>,
+        turns: List<AiMessage>,
+        snapshot: VaultSnapshot,
+        lookup: Lookup,
+        chatty: Boolean,
         language: AppLanguage,
         webEnabled: Boolean,
         fast: Boolean,
         onEvent: (AiEvent) -> Unit
     ) {
+        briefWaiting = false
         // Stopped while it was waiting for the turn.
         if (slot.interrupted) {
             onEvent(AiEvent.Done("", 0L, emptyList()))
             return
         }
+        val beforeLoad = System.nanoTime()
         val loadFailure = load()
         if (loadFailure != null) {
             onEvent(AiEvent.Failed(loadFailure, detailFor(loadFailure)))
             return
         }
+        val loadedHere = System.nanoTime() - beforeLoad
         val loaded = loadMillis
         loadMillis = null
 
@@ -324,35 +476,31 @@ class AiEngine(
         // thing that waits on a lookup, so it is refused at the tool and named
         // as unavailable in the prompt instead of being offered and timing out.
         val webAllowed = webAllowed(webEnabled, fast)
-        // Mostly there already. After a load it comes from the file in a moment.
-        readRules(language, webAllowed, fast)
-        val turns = history.filter { it.role == "user" || it.role == "assistant" }
-        // Read the vault before the model writes anything. A 2B model on a phone
-        // does not reliably decide to call search_notes, and when it does not it
-        // answers from nowhere; the search that fills this turn's context is the
-        // same one the tool would run, so the note is already in front of it.
-        val questions = turns.filter { it.role == "user" }.map { Attachment.split(it.content).question }
-        val tools = AgentTools(vault, webEnabled = { webAllowed }, question = questions.lastOrNull().orEmpty())
-        // Both the snapshot and the ranked search walk every note on disk and
-        // score it; on a phone with a few hundred notes that is tens of
-        // milliseconds on the main thread, exactly while the answer is being
-        // asked for. They are pure reads, so they run on the default pool.
-        val (snapshot, lookup) = withContext(Dispatchers.Default) {
-            val snapshot = vault.snapshot()
-            snapshot to search(questions, snapshot.notes)
+        val earlier = turns.dropLast(1)
+        val before = chat(earlier)
+        // Mostly it all stands there already.
+        val ready = readAhead(language, webAllowed, fast, before, mayRead = !chatty)
+        if (slot.interrupted) {
+            onEvent(AiEvent.Done("", 0L, emptyList()))
+            return
         }
+        val question = Attachment.split(turns.last().content).question
+        val tools = AgentTools(vault, webEnabled = { webAllowed }, question = question)
         val sampling = Sampling.forModel(inspectedArch)
         val format = ToolFormat.forModel(inspectedArch)
-        val built = buildConversation(
-            handle = activeHandle,
-            language = language,
-            snapshot = snapshot,
-            webEnabled = webAllowed,
-            fast = fast,
-            format = format,
-            turns = turns,
-            lookup = lookup
-        )
+        val built = if (ready) {
+            buildConversation(
+                handle = activeHandle,
+                system = AiMessage("system", Prompt.system(language, webAllowed, fast, format)),
+                snapshot = snapshot,
+                fast = fast,
+                earlier = before,
+                newest = turns.last(),
+                lookup = lookup
+            )
+        } else {
+            listOf(AiMessage("system", Prompt.brief(language)), turns.last())
+        }
         val conversation = built.toMutableList()
         // The question as the model gets it, with the notes in front of it. Everything
         // before it will stand in the next prompt unchanged; it will not, because the
@@ -360,7 +508,9 @@ class AiEngine(
         val asked = built.lastOrNull { it.role == "user" }
 
         val usedTools = ArrayList<String>()
+        val startedAt = System.nanoTime()
         var firstWordAt = 0L
+        val shown = StringBuilder()
         val answerBudget = tokenBudget(fast)
         var final = ""
         var cost: AnswerCost? = null
@@ -415,6 +565,7 @@ class AiEngine(
                         if (visible.isNotEmpty()) {
                             if (firstWordAt == 0L && visible.isNotBlank()) firstWordAt = System.nanoTime()
                             streamed.append(visible)
+                            shown.append(visible)
                             onEvent(AiEvent.Token(visible))
                         }
                         return !gate.complete
@@ -429,6 +580,7 @@ class AiEngine(
                 val tail = gate.push(think.flush()) + gate.flush()
                 if (tail.isNotEmpty()) {
                     streamed.append(tail)
+                    shown.append(tail)
                     onEvent(AiEvent.Token(tail))
                 }
 
@@ -455,12 +607,12 @@ class AiEngine(
 
                 if (call == null) {
                     final = visibleText
+                    conversation += AiMessage("assistant", ThinkingMode.asWritten(text, reasoningModel))
                     val leftoverCall = ToolCallParser.opening(text) >= 0
                     if (leftoverCall) {
                         // Malformed call: tell the model what was wrong and let
                         // it try once more without it becoming a dead end.
                         if (round < MAX_TOOL_ROUNDS) {
-                            conversation += AiMessage("assistant", ThinkingMode.asWritten(text, reasoningModel))
                             conversation += AiMessage("user", format.correction)
                             return@repeat
                         }
@@ -486,7 +638,10 @@ class AiEngine(
                 )
                 (toolResult.createdNote ?: toolResult.openedNote)?.let { onEvent(AiEvent.NoteChanged(it)) }
 
-                if (visibleText.isNotEmpty() && streamed.isBlank()) onEvent(AiEvent.Token(visibleText))
+                if (visibleText.isNotEmpty() && streamed.isBlank()) {
+                    shown.append(visibleText)
+                    onEvent(AiEvent.Token(visibleText))
+                }
                 conversation += AiMessage("assistant", ThinkingMode.asWritten(text, reasoningModel))
                 // A long note is cut to the room that is left: the question and the notes
                 // already found stay, and so does the space for the answer.
@@ -506,75 +661,61 @@ class AiEngine(
 
         // The model loads and writes on this phone, so it may be loaded ahead (again).
         if (final.isNotBlank()) mark.end()
+        // The next prompt repeats this one to the letter, unless it was the brief kind.
+        if (ready && !slot.interrupted) {
+            val sent = conversation.drop(built.size - 1)
+            transcript.add(earlier, turns.last().content, shown.toString().trim().ifEmpty { final.trim() }, sent)
+        }
         val timing = AnswerTiming(
             loadMillis = loaded,
             loadedAhead = loadedAhead,
+            // All of the wait that was neither loading nor reading the question.
+            waitedMillis = (startedAt - askedAt - (if (loadedAhead) 0L else loadedHere)).coerceAtLeast(0L) / 1_000_000,
+            notAhead = notAhead.takeIf { loaded != null && !loadedAhead },
+            threads = threads,
+            thermalStatus = thermalStatus(),
             firstWordMillis = firstWordAt.takeIf { it != 0L }?.let { (it - askedAt) / 1_000_000 }
         )
-        onEvent(AiEvent.Done(final, (System.nanoTime() - askedAt) / 1_000_000, usedTools, cost, timing))
+        onEvent(AiEvent.Done(final, (System.nanoTime() - askedAt) / 1_000_000, usedTools, cost, timing, loadedModelName()))
     }
 
     /**
-     * The system message plus the turns, fitted to the context window.
+     * The system message, the chat so far and the newest question, fitted to the window.
      *
-     * What changes with each question (the notes, the date, the size of the vault) goes
-     * into the newest question and not into the system message. The rules and the older
-     * turns then read the same every time, and the engine does not read them again.
-     *
-     * The vault context is the one part that grows with the answer's budget, so
-     * it is the part that gives way: sizes from a page of notes down to none are
-     * tried with the model's own tokenizer, and the largest that leaves room for
-     * the answer and a tool result wins. A long chat with an attached document can
-     * fill the window even so, and `Fast` mode starts from a lighter page.
+     * [system] and [earlier] stand in the context already, to the letter. What is read now is
+     * the question with what belongs to it alone, so that is where every token counts.
      */
     private fun buildConversation(
         handle: Long,
-        language: AppLanguage,
+        system: AiMessage,
         snapshot: VaultSnapshot,
-        webEnabled: Boolean,
         fast: Boolean,
-        format: ToolFormat,
-        turns: List<AiMessage>,
+        earlier: List<AiMessage>,
+        newest: AiMessage,
         lookup: Lookup
     ): List<AiMessage> {
         val now = LocalDateTime.now()
-        val today = now.toLocalDate()
         val zone = ZoneId.systemDefault()
-        val asked = turns.lastOrNull { it.role == "user" }?.let { Attachment.split(it.content) }
-        val time = listOf(Clock.line(now), Clock.calendar(asked?.question.orEmpty(), today)).filter { it.isNotEmpty() }.joinToString("\n")
-        val smallTalk = asked != null && asked.document == null && NoteSearch.smallTalk(asked.question)
+        val asked = Attachment.split(newest.content)
+        val document = asked.document?.let { text ->
+            PromptFit.shorten(text, documentTokens(fast)) { LlamaBridge.countTokens(handle, it) }
+        }
         val room = contextLimit(handle, tokenBudget(fast)) - toolReserve(fast)
-        val system = AiMessage("system", Prompt.system(language, webEnabled, fast, format))
-        val newest = turns.indexOfLast { it.role == "user" }
         var smallest = emptyList<AiMessage>()
         for (budget in contextBudgets(fast)) {
-            val withNotes = turns.mapIndexed { index, turn ->
-                val parts = Attachment.split(turn.content)
-                val document = parts.document?.let { text ->
-                    PromptFit.shorten(text, if (index == newest) documentTokens(fast) else OLD_DOCUMENT_TOKENS) {
-                        LlamaBridge.countTokens(handle, it)
-                    }
-                }
-                if (index != newest) turn.copy(content = Attachment.join(parts.question, document))
-                else turn.copy(
-                    content = Prompt.question(
-                        question = parts.question,
-                        now = time,
-                        noteCount = snapshot.notes.size,
-                        folderCount = snapshot.folders.size,
-                        vault = if (smallTalk) VaultContext.SmallTalk
-                        else VaultContext.build(lookup.query, lookup.hits, snapshot.notes, budget) {
-                            Clock.ago(it.modifiedAt, today, zone)
-                        },
-                        document = document
-                    )
+            val question = newest.copy(
+                content = Prompt.question(
+                    question = asked.question,
+                    vault = if (NoteSearch.nothingToFind(asked.question)) VaultContext.Nothing
+                    else VaultContext.build(lookup.query, lookup.hits, snapshot.notes, budget) {
+                        Clock.ago(it.modifiedAt, now.toLocalDate(), zone)
+                    },
+                    document = document,
+                    time = Clock.time(asked.question, now)
                 )
-            }
+            )
             val candidate = fitConversation(
-                handle,
-                listOf(system) + withNotes,
-                question = withNotes.getOrNull(newest),
-                reservedTokens = tokenBudget(fast)
+                handle, listOf(system) + earlier + question, question = question, reservedTokens = tokenBudget(fast)
             )
             smallest = candidate
             val tokens = LlamaBridge.countTokens(handle, PromptFit.render(candidate))
@@ -591,7 +732,7 @@ class AiEngine(
      */
     private fun search(questions: List<String>, notes: List<Note>): Lookup {
         val question = questions.lastOrNull().orEmpty()
-        if (question.isBlank()) return Lookup(question, emptyList())
+        if (question.isBlank() || NoteSearch.nothingToFind(question)) return Lookup(question, emptyList())
         val own = Lookup(question, vault.rankedSearch(question, notes, limit = SEARCH_LIMIT))
         if (VaultContext.evidence(own.hits).isNotEmpty() || !NoteSearch.goesOn(question)) return own
         val before = questions.dropLast(1).lastOrNull { it.isNotBlank() && !NoteSearch.goesOn(it) } ?: return own
@@ -626,6 +767,16 @@ class AiEngine(
         const val STATE_DIRECTORY = "rules"
         const val PRELOAD_MARK = "loading-ahead"
 
+        /** Stands where the next question will, while the text before it is read ahead. */
+        private const val NEXT_QUESTION = "\u0001"
+
+        /** About 200 tokens to read and 16 to write, for each number of cores. */
+        private const val MEASURED_SENTENCES = 20
+        private const val MEASURED_WORDS = 16
+
+        /** Characters of a question that may be answered before the rules have been read. */
+        const val BRIEF_QUESTION = 20
+
         /** Hits the search hands over; at most [VaultContext.MAX_NOTES] are shown. */
         const val SEARCH_LIMIT = 12
 
@@ -636,9 +787,6 @@ class AiEngine(
         const val FAST_DOCUMENT_TOKENS = 1500
 
         fun documentTokens(fast: Boolean): Int = if (fast) FAST_DOCUMENT_TOKENS else DOCUMENT_TOKENS
-
-        /** Tokens of it that stay in the chat for the questions after. */
-        const val OLD_DOCUMENT_TOKENS = 1200
 
         /** Written pieces between two looks at the phone's temperature: about a second. */
         const val THERMAL_CHECK_EVERY = 16
@@ -676,8 +824,7 @@ class AiEngine(
          */
         val CONTEXT_BUDGETS = intArrayOf(
             VaultContext.DEFAULT_BUDGET,
-            1200,
-            600,
+            300,
             0
         )
 
@@ -687,7 +834,7 @@ class AiEngine(
          * what costs prefill time, so Fast carries two short excerpts and then
          * falls back to names the model can read itself.
          */
-        val FAST_CONTEXT_BUDGETS = intArrayOf(1200, 600, 0)
+        val FAST_CONTEXT_BUDGETS = intArrayOf(250, 0)
 
         /**
          * Tokens kept free for the result of a tool call made in this turn: a

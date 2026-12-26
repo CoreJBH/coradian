@@ -7,29 +7,36 @@ import java.security.MessageDigest
 /**
  * Whether the model may be made ready before there is a question.
  *
- * It saves the wait at the first question and costs a load that may turn out to be for
- * nothing. So it is left out when the phone is already warm, saving its battery or short of
- * memory. The question then loads the model itself, as it always did.
+ * An answer within a second needs it: a load takes two or three. It is left out when the
+ * phone is already hot or short of memory. The question then loads the model itself.
  */
 object Preload {
 
     /** What the phone says about itself at that moment. */
     data class Phone(
         val thermalStatus: Int,
-        val powerSave: Boolean,
         val availableBytes: Long,
         val lowMemory: Boolean
     )
 
-    fun allowed(phone: Phone, modelBytes: Long): Boolean =
-        modelBytes > 0L && coolEnough(phone) && !phone.lowMemory &&
-            phone.availableBytes >= modelBytes + ModelCatalog.ROOM_BESIDE_MODEL
+    /** Why the model was not loaded ahead, for the line under the answer. */
+    enum class Reason { NO_MODEL, HOT, LOW_MEMORY, FAILED_BEFORE }
 
-    /** Reading the rules into a loaded model asks for no memory, only for work. */
-    fun mayRead(phone: Phone): Boolean = coolEnough(phone)
+    /**
+     * What speaks against loading a model of [modelBytes] now, or null.
+     *
+     * A phone that is only warm is no reason. A question would load the model all the same,
+     * and v1.1.15 made everyone wait for it who had just asked two questions in a row.
+     */
+    fun against(phone: Phone, modelBytes: Long): Reason? = when {
+        modelBytes <= 0L -> Reason.NO_MODEL
+        !mayRead(phone) -> Reason.HOT
+        phone.lowMemory || phone.availableBytes < modelBytes + ModelCatalog.ROOM_BESIDE_MODEL -> Reason.LOW_MEMORY
+        else -> null
+    }
 
-    private fun coolEnough(phone: Phone) =
-        phone.thermalStatus < CpuProfile.THERMAL_MODERATE && !phone.powerSave
+    /** Reading ahead in a loaded model asks for no memory, only for work. */
+    fun mayRead(phone: Phone): Boolean = phone.thermalStatus < CpuProfile.THERMAL_SEVERE
 
     /**
      * How long the model stays after the app is left. Long enough to look something up
@@ -37,8 +44,8 @@ object Preload {
      */
     const val KEEP_AFTER_LEAVING_MILLIS = 5L * 60 * 1000
 
-    /** Rules kept on disk: with and without `Fast`, and one to spare. Older ones go. */
-    const val KEPT_STATES = 3
+    /** States kept on disk: for two models, the rules alone and with today under them. */
+    const val KEPT_STATES = 4
 
     /**
      * The file the state after [rules] is kept in, or null without a directory for it.

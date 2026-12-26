@@ -54,15 +54,18 @@ A vault of plain Markdown files, plus a local agent that can read them.
   built three times and the phone gets the build for its processor: the dot-product and
   matrix instructions of newer phones do most of the work where they exist. It reads
   with up to six threads and writes with up to three, on the fast cores only, and with
-  fewer when Android says the phone is getting hot. It also keeps what it has read: the
-  next question reads the new part of the chat, not all of it. The line under an answer
-  says how long loading, the first word and reading took, and how fast it wrote.
-* **Ready before you ask.** The model is loaded while the chat is on the screen, by several
-  threads at once, and what it has read of the app's own rules is kept in the cache
-  directory (rules only, never a note), so that the first question does not wait for
-  either. It goes when you turn on `AI OFF`, five minutes after you leave the app, or
-  sooner when Android runs short of memory. A warm phone, battery saver or little free
-  memory puts loading off until you ask (`Preload.kt`).
+  fewer when Android says the phone is getting hot. The line under an answer says how long
+  loading, waiting, the first word and reading took, and how fast it wrote.
+* **Everything but the question is read before you ask.** A phone reads 15 to 40 tokens a
+  second, so what is still unread when you press send is the wait. While the chat is on the
+  screen the app loads the model and has it read its rules, the day and the chat so far, and
+  it does so again after every answer. Your question is then the only thing left: 12 tokens
+  for one word, 20 to 30 for a sentence. The rules' state is kept in the cache directory
+  (rules and date only, never a note or a chat) so that later starts do not read it again.
+  A question about your notes still brings a short piece of them along, which takes seconds;
+  the notes found are shown at once meanwhile, and a tap opens them. A phone that is really
+  hot or short of memory waits until you ask, and the line under the answer says so
+  (`Preload.kt`, `Transcript.kt`).
 * **Three models to choose from**, in Settings: Qwen3.5 2B for quick answers, Qwen3.5 4B for
   the best ones, and Bonsai 2 4B, the 4B with every weight brought down to -1, 0 or 1, in a
   file the size of the 2B. The engine has its own code for such weights on phones with the

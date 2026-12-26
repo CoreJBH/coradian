@@ -2,6 +2,8 @@ package com.corejbh.coradian.ui
 
 import com.corejbh.coradian.data.AppLanguage
 import com.corejbh.coradian.ai.AnswerTiming
+import com.corejbh.coradian.ai.CpuProfile
+import com.corejbh.coradian.ai.Preload
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -105,5 +107,16 @@ class StringsTest {
         AppLanguage.entries.forEach {
             assertEquals(2, LocalizedStrings.of(it).answerTiming(AnswerTiming(1000, true, 1000))!!.split(" · ").size)
         }
+    }
+
+    @Test
+    fun `a wait and its reason are not hidden`() {
+        val ko = LocalizedStrings.of(AppLanguage.KO)
+        assertEquals("기다림 1.8초 · 첫 글자 2.4초", ko.answerTiming(AnswerTiming(null, false, 2400, waitedMillis = 1800)))
+        assertEquals("첫 글자 0.6초", ko.answerTiming(AnswerTiming(null, false, 600, waitedMillis = 20)))
+        assertEquals(
+            "불러오기 2.7초 (폰이 뜨거워 미리 못 함) · 첫 글자 3.4초 · 폰이 따뜻함",
+            ko.answerTiming(AnswerTiming(2700, false, 3400, notAhead = Preload.Reason.HOT, thermalStatus = CpuProfile.THERMAL_SEVERE))
+        )
     }
 }
