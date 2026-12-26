@@ -279,7 +279,9 @@ Header read_header(const std::string & path) {
 
 /** The running state of the model after `tokens` tokens of the prompt. */
 struct Checkpoint {
-    enum class Kind { RULES, HISTORY, PROMPT };
+    // STABLE: after the rules that never change. RULES: after the system message, with the
+    // day in it. HISTORY: where the next question begins. PROMPT: before the answer.
+    enum class Kind { STABLE, RULES, HISTORY, PROMPT };
     Kind kind = Kind::RULES;
     size_t tokens = 0;
     std::vector<uint8_t> state;
@@ -302,6 +304,10 @@ struct Session {
 
     // What the context holds. Touched only by the turn that owns the context.
     std::vector<llama_token> read;
+    // The same as text, or empty when that is not known. What the model wrote need not come
+    // apart into the tokens it wrote it in, so a prompt that goes on from here is compared as
+    // text, and the tokens stay what they are.
+    std::string said;
     bool intact = true;
     bool can_trim = false;
     std::vector<Checkpoint> checkpoints;
@@ -361,6 +367,7 @@ void apply_threads(Session * session) {
 void forget(Session * session) {
     llama_memory_clear(llama_get_memory(session->ctx), true);
     session->read.clear();
+    session->said.clear();
     session->intact = true;
 }
 
@@ -417,6 +424,7 @@ size_t rewind_to_shared(Session * session, const std::vector<llama_token> & next
         session->checkpoints.clear();
         return 0;
     }
+    if (plan.keep != session->read.size()) session->said.clear();
     session->read.resize(plan.keep);
     session->intact = true;
     // A point past the shared part belongs to a conversation that is gone.
@@ -436,6 +444,7 @@ enum class Reading { DONE, CANCELLED, FAILED };
 Reading read_rest(Session * session, std::vector<llama_token> & tokens, size_t rules_end, size_t history_end) {
     const std::vector<size_t> marks = {rules_end, history_end};
     const size_t n_batch = llama_n_batch(session->ctx);
+    if (session->read.size() < tokens.size()) session->said.clear();
     while (session->read.size() < tokens.size()) {
         if (session->cancel.load()) return Reading::CANCELLED;
         apply_threads(session);
@@ -521,7 +530,7 @@ bool recall(Session * session, const std::vector<llama_token> & tokens, const st
             static_cast<llama_pos>(tokens.size()) - 1) return refuse();
     session->read = tokens;
     session->intact = true;
-    save_checkpoint(session, Checkpoint::Kind::RULES);
+    save_checkpoint(session, Checkpoint::Kind::STABLE);
     return true;
 }
 
@@ -562,18 +571,34 @@ void install_log_callback() {
 }
 
 // Tokenizes into `out`; returns false when the prompt does not fit.
-bool tokenize(const llama_vocab * vocab, const std::string & text, std::vector<llama_token> & out) {
+/** `opens` is true for a text a context begins with: some models want a token of their own there. */
+bool tokenize(const llama_vocab * vocab, const std::string & text, std::vector<llama_token> & out,
+              bool opens = true) {
     int32_t needed = llama_tokenize(vocab, text.c_str(), static_cast<int32_t>(text.size()),
-                                    nullptr, 0, true, true);
+                                    nullptr, 0, opens, true);
     if (needed == INT32_MIN) return false;
     if (needed < 0) needed = -needed;
     if (needed <= 0) return true;
     out.resize(static_cast<size_t>(needed) + 8);
     int32_t written = llama_tokenize(vocab, text.c_str(), static_cast<int32_t>(text.size()),
-                                     out.data(), static_cast<int32_t>(out.size()), true, true);
+                                     out.data(), static_cast<int32_t>(out.size()), opens, true);
     if (written < 0) return false;
     out.resize(static_cast<size_t>(written));
     return true;
+}
+
+/** `text` as tokens, those the context already holds first when `text` goes on from them. */
+bool tokens_of(const Session * session, const std::string & text, std::vector<llama_token> & out) {
+    const std::string & said = session->said;
+    if (session->intact && !said.empty() && text.size() >= said.size() &&
+        text.compare(0, said.size(), said) == 0) {
+        std::vector<llama_token> rest;
+        if (text.size() > said.size() && !tokenize(session->vocab, text.substr(said.size()), rest, false)) return false;
+        out = session->read;
+        out.insert(out.end(), rest.begin(), rest.end());
+        return true;
+    }
+    return tokenize(session->vocab, text, out);
 }
 
 const char * piece_of(const llama_vocab * vocab, llama_token token, std::string & scratch) {
@@ -885,15 +910,22 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeFormatChat(JNIEnv * env, jobject,
 }
 
 /**
- * Reads the rules that open every prompt, before there is a question.
+ * Reads what will open the next prompt, before there is a question: the rules, the day and
+ * the chat so far.
  *
- * `state` is where the result is kept between two starts of the app; "" for nowhere.
- * Returns 0 when it was stopped or failed, 1 when they stood in the context already, 2 when
- * they came from the file, and 3 when they were read.
+ * `stable` is the part of `text` at its front that is the same every day. `state` is where
+ * the result of reading that part is kept between two starts of the app; "" for nowhere.
+ * With `may_read` false nothing of the stable part is read that is neither here nor in the
+ * file, so the caller can decide what to do with a question that is waiting.
+ *
+ * Returns 0 when it was stopped, failed or would have had to read, 1 when all of it stood in
+ * the context, 2 when the stable part came from the file, 3 when the stable part was read,
+ * and 4 when only what follows it was.
  */
 JNIEXPORT jint JNICALL
-Java_com_corejbh_coradian_ai_LlamaBridge_nativeWarm(JNIEnv * env, jobject, jlong handle,
-                                                    jstring rules, jstring state) {
+Java_com_corejbh_coradian_ai_LlamaBridge_nativeReadAhead(JNIEnv * env, jobject, jlong handle,
+                                                         jstring text, jstring stable,
+                                                         jstring state, jboolean may_read) {
     Session * session = as_session(handle);
     if (session == nullptr) return 0;
     bool expected = false;
@@ -905,25 +937,49 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeWarm(JNIEnv * env, jobject, jlong
     } busy_guard{session};
 
     try {
+        const std::string whole = to_string(env, text);
         std::vector<llama_token> tokens;
-        if (!tokenize(session->vocab, to_string(env, rules), tokens) || tokens.empty()) return 0;
+        if (!tokens_of(session, whole, tokens) || tokens.empty()) return 0;
         if (static_cast<int32_t>(tokens.size()) >= session->n_ctx - 16) return 0;
-        if (session->intact && session->read.size() >= tokens.size() &&
-            std::equal(tokens.begin(), tokens.end(), session->read.begin())) return 1;
+        if (session->intact && session->read == tokens) {
+            session->said = whole;
+            return 1;
+        }
 
         const OnFastCores while_reading(session->cores);
         llama_synchronize(session->ctx);
-        const std::string path = to_string(env, state);
-        session->checkpoints.clear();
-        if (recall(session, tokens, path)) return 2;
-        forget(session);
-        if (read_rest(session, tokens, tokens.size(), 0) != Reading::DONE) return 0;
-        remember(session, tokens, path);
-        return 3;
+
+        // Only a front that comes apart the same way alone and in the whole can be kept.
+        std::vector<llama_token> front;
+        if (!tokenize(session->vocab, to_string(env, stable), front) || front.size() > tokens.size() ||
+            !std::equal(front.begin(), front.end(), tokens.begin())) front.clear();
+
+        int how = 4;
+        const size_t kept = rewind_to_shared(session, tokens);
+        if (front.empty() && kept == 0 && may_read != JNI_TRUE) return 0;
+        if (kept < front.size()) {
+            const std::string path = to_string(env, state);
+            session->checkpoints.clear();
+            if (recall(session, front, path)) {
+                how = 2;
+            } else {
+                if (may_read != JNI_TRUE) return 0;
+                forget(session);
+                if (read_rest(session, front, 0, 0) != Reading::DONE) return 0;
+                save_checkpoint(session, Checkpoint::Kind::STABLE);
+                remember(session, front, path);
+                how = 3;
+            }
+        }
+        const size_t rules_end = coradian::prefix::message_start(tokens, tokens.front(), 1);
+        if (read_rest(session, tokens, rules_end, 0) != Reading::DONE) return 0;
+        save_checkpoint(session, Checkpoint::Kind::HISTORY);
+        session->said = whole;
+        return how;
     } catch (const std::exception & e) {
-        note_problem(std::string("native warm failed: ") + e.what());
+        note_problem(std::string("native read ahead failed: ") + e.what());
     } catch (...) {
-        note_problem("native warm failed: unknown native error");
+        note_problem("native read ahead failed: unknown native error");
     }
     session->intact = false;
     return 0;
@@ -986,8 +1042,9 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
             on_token = env->GetMethodID(sink_class, "onToken", "(Ljava/lang/String;)Z");
         }
 
+        const std::string asked = to_string(env, prompt);
         std::vector<llama_token> tokens;
-        if (!tokenize(session->vocab, to_string(env, prompt), tokens)) {
+        if (!tokens_of(session, asked, tokens)) {
             return to_jstring(env, "");
         }
 
@@ -1014,7 +1071,10 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
         const Reading reading = read_rest(session, tokens, rules_end, history_end);
         if (reading == Reading::CANCELLED) return to_jstring(env, "");
         if (reading == Reading::FAILED) error = "DECODE_FAILED";
-        if (error.empty()) save_checkpoint(session, Checkpoint::Kind::PROMPT);
+        if (error.empty()) {
+            save_checkpoint(session, Checkpoint::Kind::PROMPT);
+            session->said = asked;
+        }
         session->read_micros.store(now_micros() - read_started);
 
         if (error.empty()) {
@@ -1101,6 +1161,7 @@ Java_com_corejbh_coradian_ai_LlamaBridge_nativeGenerate(JNIEnv * env, jobject, j
                 if (llama_decode(session->ctx, batch) != 0) break;
                 session->intact = true;
                 session->read.push_back(id);
+                if (!session->said.empty()) session->said.append(scratch, 0, piece_len);
             }
             // `pending` can only hold the start of a character the model never
             // finished (a stop token in the middle of a syllable). There is no text
