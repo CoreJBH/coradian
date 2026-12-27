@@ -87,6 +87,12 @@ A vault of plain Markdown files, plus a local agent that can read them.
   turn it on. The model writes the search string after reading your notes. It is told to
   keep note text out of it and a long query is refused, but no code can rule out a word
   from a note, so leave `Web` off for a vault that must never leave the phone.
+* **Tidying, with you deciding.** The AI looks at the notes that have no real title, no
+  folder or no tags, one at a time, and suggests what is missing; notes that say nearly the
+  same are found by comparing them. Suggestions wait on a screen of their own until you pick
+  them. Links follow a note that gets a new name or folder, nothing is ever deleted, and one
+  button takes the last tidying back. With `Look while charging` on, the app does the reading
+  while the phone charges and lies unused, and stops when it gets warm.
 * **Documents in.** `.md`, `.txt`, `.csv`, source code, `.docx`, `.xlsx`, `.pptx`,
   `.hwpx` and PDF text layers can be attached to a question or opened as text.
 * **Voice notes.** Pick an `.m4a`, `.mp3` or `.wav`; it is decoded to 16 kHz PCM on the
@@ -100,8 +106,9 @@ A vault of plain Markdown files, plus a local agent that can read them.
 * It does not sync, sign in, or upload. The only permission the app declares is
   `INTERNET`, and it is used for exactly two things: downloading a model you asked for,
   and a web lookup while the `Web` switch is on.
-* It does not run a vision model, an embedding index, or a background service. There is
-  no semantic search: `search_notes` is a case-insensitive text match over titles and
+* It does not run a vision model or an embedding index, and nothing runs in the background
+  but the look through the notes while charging, which can be turned off. There is no
+  semantic search: `search_notes` is a case-insensitive text match over titles and
   bodies.
 * It does not extract text from a scanned PDF. A PDF with no text layer is reported as
   having no readable text rather than guessed at.

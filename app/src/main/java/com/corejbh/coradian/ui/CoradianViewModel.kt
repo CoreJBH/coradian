@@ -25,12 +25,18 @@ import com.corejbh.coradian.ai.RankedModel
 import com.corejbh.coradian.ai.Sampling
 import com.corejbh.coradian.ai.ThinkFilter
 import com.corejbh.coradian.ai.ThinkingMode
+import com.corejbh.coradian.ai.Tidier
+import com.corejbh.coradian.ai.TidyJob
 import com.corejbh.coradian.ai.WhisperBridge
+import com.corejbh.coradian.ai.Workshop
 import com.corejbh.coradian.data.AppLanguage
 import com.corejbh.coradian.data.Note
 import com.corejbh.coradian.data.NoteOrderStore
 import com.corejbh.coradian.data.SettingsStore
-import com.corejbh.coradian.data.VaultRepository
+import com.corejbh.coradian.data.TidyItem
+import com.corejbh.coradian.data.TidyPlan
+import com.corejbh.coradian.data.Twins
+import com.corejbh.coradian.data.VaultSnapshot
 import com.corejbh.coradian.graph.LinkIndex
 import com.corejbh.coradian.voice.AudioDecoder
 import kotlinx.coroutines.Dispatchers
@@ -79,6 +85,26 @@ data class VoiceState(
     enum class Stage { IDLE, DECODING, TRANSCRIBING, SUMMARISING, DONE, FAILED }
 }
 
+/** The suggestions for tidying the vault, and the run that looks for them. */
+data class TidyState(
+    val items: List<TidyItem> = emptyList(),
+    val picked: Set<String> = emptySet(),
+    val running: Boolean = false,
+    /** Notes the run has behind it, of [total], and the one it is reading. */
+    val done: Int = 0,
+    val total: Int = 0,
+    val reading: String = "",
+    /** Why the last run ended before the last note, or null. */
+    val stopped: String? = null,
+    /** The last run got to the end. */
+    val finished: Boolean = false,
+    /** How many notes one undo would put back. */
+    val undoable: Int = 0,
+    /** Files are being written; nothing else may be started. */
+    val writing: Boolean = false,
+    val whileCharging: Boolean = true
+)
+
 data class CoradianUiState(
     val language: AppLanguage = AppLanguage.EN,
     val notes: List<Note> = emptyList(),
@@ -109,7 +135,8 @@ data class CoradianUiState(
     /** Folder path -> note file names in the order the user dragged them into. */
     val noteOrder: Map<String, List<String>> = emptyMap(),
     /** Parent folder path -> folder names, likewise dragged into place. */
-    val folderOrder: Map<String, List<String>> = emptyMap()
+    val folderOrder: Map<String, List<String>> = emptyMap(),
+    val tidy: TidyState = TidyState()
 ) {
     val strings: Strings get() = LocalizedStrings.of(language)
     val assistantBusy: Boolean get() = status != AiStatus.IDLE
@@ -125,10 +152,11 @@ data class CoradianUiState(
  */
 class CoradianViewModel(app: Application) : AndroidViewModel(app) {
 
-    private val settings = SettingsStore(app)
-    private val vault = VaultRepository(app)
-    private val models = ModelStore(app)
-    private val engine = AiEngine(app, vault, settings, models)
+    private val workshop = Workshop.of(app)
+    private val settings = workshop.settings
+    private val vault = workshop.vault
+    private val models: ModelStore = workshop.models
+    private val engine: AiEngine = workshop.engine
     private val audio = AudioDecoder(app)
     private val orderStore = NoteOrderStore(app)
 
@@ -142,7 +170,8 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
             whisperName = settings.whisperModel,
             whisperLanguage = settings.whisperLanguage,
             noteOrder = orderStore.allNotes(),
-            folderOrder = orderStore.allFolders()
+            folderOrder = orderStore.allFolders(),
+            tidy = TidyState(whileCharging = settings.tidyWhileCharging)
         )
     )
     val state: StateFlow<CoradianUiState> = _state.asStateFlow()
@@ -156,6 +185,9 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
     /** Frees the model some time after the app was left. */
     private var leavingJob: Job? = null
 
+    /** Looks through the notes for what could be tidied. */
+    private var tidyJob: Job? = null
+
     /** Unloaded by hand: it stays that way until a question or another choice needs it. */
     private var heldBack = false
     private var attachmentText: String? = null
@@ -165,6 +197,11 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         refresh()
         refreshInstalledModels()
         _state.update { it.copy(availableRam = availableMemory(app)) }
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { TidyJob.plan(app) }
+            // What was found while the phone charged is there from the first moment.
+            showTidy()
+        }
     }
 
     // ------------------------------------------------------------------ vault
@@ -334,7 +371,9 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
     fun setAiEnabled(enabled: Boolean) {
         settings.aiEnabled = enabled
         _state.update { it.copy(aiEnabled = enabled) }
+        planTidying()
         if (!enabled) {
+            stopTidy()
             // Handing back a gigabyte of weights takes a moment, so it stays off
             // the main thread.
             viewModelScope.launch(Dispatchers.IO) { engine.unload() }
@@ -361,6 +400,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
      * and goes at once when the phone runs short of memory ([memoryIsShort]).
      */
     fun appHidden() {
+        stopTidy()
         leavingJob?.cancel()
         leavingJob = viewModelScope.launch {
             do delay(Preload.KEEP_AFTER_LEAVING_MILLIS) while (_state.value.assistantBusy)
@@ -382,7 +422,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun prepareModel(delayMillis: Long = PREPARE_DELAY_MILLIS) {
         val now = _state.value
-        if (!now.aiEnabled || now.assistantBusy || now.voice.running || heldBack) return
+        if (!now.aiEnabled || now.assistantBusy || now.voice.running || now.tidy.running || heldBack) return
         // What the engine is reading goes on: the rules are the same for every chat and
         // switch, and stopping would only begin them again.
         prepareJob?.cancel()
@@ -390,7 +430,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
             // Two taps in a row, or the first frames of the app, come before this.
             delay(delayMillis)
             val state = _state.value
-            if (!state.aiEnabled || state.assistantBusy || state.voice.running) return@launch
+            if (!state.aiEnabled || state.assistantBusy || state.voice.running || state.tidy.running) return@launch
             engine.prepare(state.language, state.webEnabled, state.fastMode, told(state.chat))
         }
     }
@@ -470,6 +510,8 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         val trimmed = text.trim()
         if (trimmed.isEmpty() || _state.value.assistantBusy) return
         if (!_state.value.aiEnabled) return
+        // A question comes first; the notes that are left are looked at another time.
+        stopTidy()
         heldBack = false
         val language = _state.value.language
         val webEnabled = _state.value.webEnabled
@@ -623,6 +665,176 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         engine.cancel()
     }
 
+    // ------------------------------------------------------------------ tidying
+
+    /** Reads the vault and the shelf anew, for the screen with the suggestions. */
+    fun tidyShown() {
+        viewModelScope.launch {
+            refreshNow()
+            showTidy()
+        }
+    }
+
+    /**
+     * Puts on the screen what is on the shelf for the vault as it is.
+     *
+     * [twins] is the slow part, a comparison of every note with every other, and nothing the
+     * model does changes it, so a run hands its own back in.
+     */
+    private suspend fun showTidy(snapshot: VaultSnapshot? = null, twins: List<List<Note>>? = null) {
+        val (items, undoable) = withContext(Dispatchers.IO) {
+            val vaultNow = snapshot ?: vault.snapshot()
+            workshop.shelf.items(vaultNow.notes, vaultNow.folders, twins ?: Twins.find(vaultNow.notes)) to
+                workshop.tidy.undoable()
+        }
+        val ids = items.mapTo(HashSet()) { it.id }
+        _state.update { it.copy(tidy = it.tidy.copy(items = items, picked = it.tidy.picked intersect ids, undoable = undoable)) }
+    }
+
+    /** Has the model look at every note it has not seen as it is now. */
+    fun startTidy() {
+        val now = _state.value
+        if (now.tidy.running || now.tidy.writing || now.assistantBusy || now.voice.running) return
+        if (!now.aiEnabled) return
+        prepareJob?.cancel()
+        engine.stopPreparing()
+        heldBack = false
+        _state.update {
+            it.copy(tidy = it.tidy.copy(running = true, done = 0, total = 0, reading = "", stopped = null, finished = false))
+        }
+        tidyJob = viewModelScope.launch {
+            var outcome = Tidier.Outcome(Tidier.End.STOPPED)
+            try {
+                val snapshot = withContext(Dispatchers.IO) { vault.snapshot() }
+                val twins = withContext(Dispatchers.Default) { Twins.find(snapshot.notes) }
+                showTidy(snapshot, twins)
+                val tidier = Tidier(workshop.shelf) { question -> engine.tidy(question, ahead = false) }
+                outcome = withContext(Dispatchers.Default) {
+                    tidier.run(snapshot.notes, snapshot.folders, snapshot.tags) { done, total, title ->
+                        _state.update { it.copy(tidy = it.tidy.copy(done = done, total = total, reading = title)) }
+                        if (done > 0) showTidy(snapshot, twins)
+                    }
+                }
+                showTidy(snapshot, twins)
+            } finally {
+                val strings = _state.value.strings
+                val stopped = when (outcome.end) {
+                    Tidier.End.DONE, Tidier.End.STOPPED -> null
+                    Tidier.End.WARM -> strings.tidyWarm
+                    Tidier.End.NO_ROOM -> strings.modelOutOfMemory
+                    Tidier.End.FAILED -> when (outcome.reason) {
+                        AiEvent.Reason.MODEL_MISSING -> strings.modelMissing
+                        AiEvent.Reason.ENGINE_MISSING -> strings.engineMissing
+                        AiEvent.Reason.OUT_OF_MEMORY -> strings.modelOutOfMemory
+                        AiEvent.Reason.GENERATION_FAILED -> strings.generationFailed
+                        else -> strings.modelLoadFailed
+                    }
+                }
+                _state.update {
+                    it.copy(
+                        tidy = it.tidy.copy(
+                            running = false,
+                            reading = "",
+                            stopped = stopped,
+                            finished = outcome.end == Tidier.End.DONE
+                        ),
+                        modelName = engine.loadedModelName() ?: it.modelName
+                    )
+                }
+                // The chat finds its model ready again. A question that ended this run is
+                // already being answered, and then this does nothing.
+                if (outcome.end == Tidier.End.DONE) prepareModel()
+            }
+        }
+    }
+
+    fun stopTidy() {
+        if (!_state.value.tidy.running) return
+        tidyJob?.cancel()
+        engine.stopTidying()
+    }
+
+    fun pickTidy(id: String) = _state.update {
+        val picked = it.tidy.picked
+        it.copy(tidy = it.tidy.copy(picked = if (id in picked) picked - id else picked + id))
+    }
+
+    /** Picks everything, or nothing when everything is picked. */
+    fun pickAllTidy() = _state.update {
+        val all = it.tidy.items.mapTo(HashSet()) { item -> item.id }
+        it.copy(tidy = it.tidy.copy(picked = if (it.tidy.picked.size == all.size) emptySet() else all))
+    }
+
+    /** Carries out what is picked, and only that. */
+    fun applyTidy() {
+        val picked = _state.value.tidy.let { tidy -> tidy.items.filter { it.id in tidy.picked } }
+        if (picked.isEmpty()) return
+        changeNotes {
+            val notes = vault.snapshot().notes
+            val changes = TidyPlan.make(
+                notes = notes,
+                edits = workshop.shelf.edits(picked, notes),
+                twins = picked.filter { it.kind == TidyItem.Kind.TWINS }.map { it.paths },
+                seeAlso = _state.value.strings.tidySeeAlso
+            )
+            val changed = workshop.tidy.apply(changes)
+            if (changed > 0) workshop.shelf.follow(changes, picked, vault.snapshot().notes)
+            val strings = _state.value.strings
+            if (changed > 0) String.format(Locale.US, strings.tidyApplied, changed) else strings.tidyNotApplied
+        }
+    }
+
+    /** Takes the last tidying back, all of it. */
+    fun undoTidy() = changeNotes {
+        val undone = workshop.tidy.undo()
+        workshop.shelf.back()
+        val strings = _state.value.strings
+        if (undone.kept == 0) String.format(Locale.US, strings.tidyUndone, undone.restored)
+        else String.format(Locale.US, strings.tidyUndoneKept, undone.restored, undone.kept)
+    }
+
+    /** Drops every suggestion on the screen. The notes stay as they are. */
+    fun declineTidy() = changeNotes {
+        workshop.shelf.decline(_state.value.tidy.items, vault.snapshot().notes)
+        null
+    }
+
+    /** Looks at every note once more, also at those it had nothing to say about. */
+    fun tidyFromStart() {
+        if (_state.value.tidy.running) return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { workshop.shelf.clear() }
+            startTidy()
+        }
+    }
+
+    fun setTidyWhileCharging(enabled: Boolean) {
+        settings.tidyWhileCharging = enabled
+        _state.update { it.copy(tidy = it.tidy.copy(whileCharging = enabled)) }
+        planTidying()
+    }
+
+    private fun planTidying() {
+        viewModelScope.launch(Dispatchers.IO) { TidyJob.plan(getApplication()) }
+    }
+
+    /** Runs [work] on the files, one at a time and never beside a run, and says what it says. */
+    private fun changeNotes(work: suspend () -> String?) {
+        val tidy = _state.value.tidy
+        if (tidy.writing || tidy.running) return
+        _state.update { it.copy(tidy = it.tidy.copy(writing = true)) }
+        viewModelScope.launch {
+            try {
+                val message = withContext(Dispatchers.IO) { work() }
+                refreshNow()
+                showTidy()
+                if (message != null) _state.update { it.copy(message = message) }
+            } finally {
+                _state.update { it.copy(tidy = it.tidy.copy(writing = false)) }
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ models
 
     fun refreshInstalledModels() {
@@ -667,6 +879,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { it.copy(message = it.strings.downloadFailed) }
             } else {
                 selectModel(file.name)
+                planTidying()
                 _state.update { it.copy(message = "${it.strings.installed}: ${file.name}") }
             }
             refreshInstalledModels()
@@ -691,6 +904,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
             }
             selectModel(file.name)
             refreshInstalledModels()
+            planTidying()
             _state.update { it.copy(message = "${it.strings.installed}: ${file.name}") }
         }
     }
@@ -720,7 +934,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Measures reading and writing with each number of cores. Offered in the preview build. */
     fun measureSpeed() {
-        if (_state.value.assistantBusy || !_state.value.aiEnabled) return
+        if (_state.value.assistantBusy || _state.value.tidy.running || !_state.value.aiEnabled) return
         prepareJob?.cancel()
         _state.update { it.copy(speedLines = emptyList(), status = AiStatus.LOADING) }
         answerJob = viewModelScope.launch {
@@ -758,6 +972,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
         // Transcribing loads a model of its own, and the summary loads this one with a
         // smaller window. Together with the chat's that would be too much.
         prepareJob?.cancel()
+        stopTidy()
         if (!_state.value.assistantBusy) viewModelScope.launch(Dispatchers.IO) { engine.unload() }
         viewModelScope.launch {
             val decoded = withContext(Dispatchers.IO) { audio.decode(uri) }

@@ -80,6 +80,7 @@ fun HomeScreen(
     onToggleFast: () -> Unit,
     onImport: () -> Unit,
     onExport: () -> Unit,
+    onTidy: () -> Unit,
     typeWelcome: Boolean = false,
     onWelcomeTyped: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -98,6 +99,8 @@ fun HomeScreen(
             onToggleFast = onToggleFast,
             onImport = onImport,
             onExport = onExport,
+            tidyCount = state.tidy.items.size,
+            onTidy = onTidy,
             onOpenSettings = onOpenSettings,
             onRefreshChat = if (state.chat.isNotEmpty()) onNewChat else null,
             refreshLabel = strings.refresh
@@ -153,6 +156,8 @@ private fun HomeTopBar(
     onToggleFast: () -> Unit,
     onImport: () -> Unit,
     onExport: () -> Unit,
+    tidyCount: Int,
+    onTidy: () -> Unit,
     onOpenSettings: () -> Unit,
     onRefreshChat: (() -> Unit)? = null,
     refreshLabel: String = ""
@@ -205,6 +210,7 @@ private fun HomeTopBar(
             GlyphIcon(Glyph.DOTS, "Menu", tint = Ink.Muted, onClick = { menuOpen = true })
             DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                 MenuItem(strings.newChat) { menuOpen = false; onNewChat() }
+                MenuItem(if (tidyCount > 0) "${strings.tidy} · $tidyCount" else strings.tidy) { menuOpen = false; onTidy() }
                 MenuItem(strings.importVault) { menuOpen = false; onImport() }
                 MenuItem(strings.exportVault) { menuOpen = false; onExport() }
                 MenuItem(strings.settings) { menuOpen = false; onOpenSettings() }

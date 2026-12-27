@@ -84,8 +84,8 @@ data class AiMessage(val role: String, val content: String)
  * The on-device agent.
  *
  * Ownership is deliberately narrow. The model handle lives here and nowhere
- * else: [load] is called by a question, or ahead of it by [prepare], and [unload]
- * frees it. A generation
+ * else: [load] is called by a question, ahead of it by [prepare], or for work that can
+ * wait by [tidy], and [unload] frees it. A generation
  * runs on the io dispatcher, one at a time ([ModelSlot.turn]), and every tool
  * call goes through [AgentTools], so the only effects an answer can have are
  * the five tools' effects on the vault.
@@ -112,6 +112,10 @@ class AiEngine(
     @Volatile
     private var preparing = false
 
+    /** True while [tidy] has the model, so that only it is stopped by [stopTidying]. */
+    @Volatile
+    private var tidying = false
+
     /** How long the last load took, until an answer has said so, and who asked for it. */
     private var loadMillis: Long? = null
     private var loadedAhead = false
@@ -134,6 +138,9 @@ class AiEngine(
     private val transcript = Transcript()
 
     private val mark = PreloadMark(File(context.noBackupFilesDir, PRELOAD_MARK))
+
+    /** The same for loads nobody waits for, so that one of them never costs the chat its head start. */
+    private val tidyMark = PreloadMark(File(context.noBackupFilesDir, TIDY_MARK))
 
     fun isLoaded(): Boolean = slot.handle != 0L
 
@@ -205,6 +212,71 @@ class AiEngine(
     /** Stops a [prepare] that is under way. It never touches an answer. */
     fun stopPreparing() {
         if (preparing) slot.interrupt()
+    }
+
+    /**
+     * Has the model fill in the form about one note ([Tidy.Ask]) and gives back its words.
+     *
+     * Work that can wait, so it gives way to everything else: a question stops it
+     * ([stopTidying]), and so does a phone that is getting warm. Each note is a turn of its
+     * own, so nobody ever waits for more than the one that is being read.
+     *
+     * @param ahead nobody is watching: then the model is loaded only with room to spare, and
+     *   not again after a load that ended the app
+     */
+    suspend fun tidy(ask: Tidy.Ask, ahead: Boolean): TidyReply = slot.turn {
+        if (slot.interrupted) return@turn TidyReply.Stopped
+        tidying = true
+        try {
+            val phone = phone()
+            if (phone.thermalStatus >= CpuProfile.THERMAL_MODERATE) return@turn TidyReply.Warm
+            if (!isLoaded()) {
+                if (ahead) {
+                    val size = withContext(Dispatchers.IO) { activeModel()?.length() ?: 0L }
+                    if (Preload.against(phone, size) != null) return@turn TidyReply.NoRoom
+                    if (!withContext(NonCancellable + Dispatchers.IO) { tidyMark.begin() }) return@turn TidyReply.NoRoom
+                }
+                val failure = load(ahead = true)
+                // Watched and well: the model works on this phone.
+                tidyMark.end()
+                if (failure != null) return@turn TidyReply.Failed(failure)
+            }
+            val handle = slot.handle
+            if (slot.interrupted || handle == 0L) return@turn TidyReply.Stopped
+            withContext(Dispatchers.IO) {
+                LlamaBridge.setThreads(handle, CpuProfile.threadsNow(phone.thermalStatus))
+                val reasoning = reasoning()
+                val prompt = ThinkingMode.prepare(
+                    LlamaBridge.formatChat(handle, listOf("system" to ask.system, "user" to ask.user), addAssistant = true),
+                    reasoning
+                ) + ask.prefill
+                val said = StringBuilder()
+                val sink = object : LlamaBridge.TokenSink {
+                    override fun onToken(piece: String): Boolean {
+                        said.append(piece)
+                        // The form has so many lines, and whatever follows them is not asked for.
+                        return !slot.interrupted && said.trimStart().count { it == '\n' } < ask.lines
+                    }
+                }
+                // The same note should be filed the same way twice, so little is left to chance,
+                // and a word from the note may stand in its title and among its tags.
+                val sampling = Sampling.forModel(inspectedArch).copy(temperature = 0.2f, presencePenalty = 0f)
+                val result = LlamaBridge.generate(handle, prompt, 1, Tidy.MAX_NEW_TOKENS, sampling, "", sink)
+                when {
+                    slot.interrupted -> TidyReply.Stopped
+                    result == LlamaBridge.DECODE_FAILED || result == LlamaBridge.CONTEXT_FULL ->
+                        TidyReply.Failed(AiEvent.Reason.GENERATION_FAILED)
+                    else -> TidyReply.Said(ThinkFilter.strip(said.toString()))
+                }
+            }
+        } finally {
+            tidying = false
+        }
+    }
+
+    /** Stops a [tidy] that is under way. It never touches an answer. */
+    fun stopTidying() {
+        if (tidying) slot.interrupt()
     }
 
     /**
@@ -401,6 +473,7 @@ class AiEngine(
         onEvent: (AiEvent) -> Unit
     ) {
         val askedAt = System.nanoTime()
+        stopTidying()
         val turns = turnsOf(history)
         // Look into the vault before anything else, also before the model is there. A small
         // model does not reliably decide to search, so the note is put in front of it; and
@@ -765,6 +838,7 @@ class AiEngine(
         /** Below the cache directory. It holds what was read of the app's own rules, never a note. */
         const val STATE_DIRECTORY = "rules"
         const val PRELOAD_MARK = "loading-ahead"
+        const val TIDY_MARK = "tidy.loading"
 
         /** Stands where the next question will, while the text before it is read ahead. */
         private const val NEXT_QUESTION = "\u0001"

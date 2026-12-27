@@ -66,6 +66,14 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_FAST_MODE, false)
         set(value) = prefs.edit().putBoolean(KEY_FAST_MODE, value).apply()
 
+    /**
+     * Whether the notes may be looked through while the phone charges and lies idle. It only
+     * prepares suggestions: no note changes until the person picks one.
+     */
+    var tidyWhileCharging: Boolean
+        get() = prefs.getBoolean(KEY_TIDY_CHARGING, true)
+        set(value) = prefs.edit().putBoolean(KEY_TIDY_CHARGING, value).apply()
+
     /** File name inside `files/models`, not a path. */
     var llamaModel: String?
         get() = prefs.getString(KEY_LLAMA_MODEL, null)
@@ -96,6 +104,7 @@ class SettingsStore(context: Context) {
         private const val KEY_AI_ENABLED = "ai_enabled"
         private const val KEY_WEB_ENABLED = "web_enabled"
         private const val KEY_FAST_MODE = "fast_mode"
+        private const val KEY_TIDY_CHARGING = "tidy_while_charging"
         private const val KEY_LLAMA_MODEL = "llama_model"
         private const val KEY_WHISPER_MODEL = "whisper_model"
         private const val KEY_WHISPER_LANGUAGE = "whisper_language"
