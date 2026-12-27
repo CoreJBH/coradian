@@ -91,8 +91,8 @@ android {
         applicationId = "com.corejbh.coradian"
         minSdk = 26
         targetSdk = 36
-        versionCode = 18
-        versionName = "1.1.16"
+        versionCode = 19
+        versionName = "1.1.17"
         manifestPlaceholders["appLabel"] = "@string/app_name"
 
         // llama.cpp and whisper.cpp are built from the sources in
