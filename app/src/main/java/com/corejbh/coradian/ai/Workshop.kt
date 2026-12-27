@@ -22,6 +22,10 @@ class Workshop private constructor(app: Context) {
     val models = ModelStore(app)
     val engine = AiEngine(app, vault, settings, models)
 
+    /** The app is on the screen. Its model is then not for the job to take away. */
+    @Volatile
+    var onScreen = false
+
     // Outside the vault, so neither is ever exported or shown as a note.
     val shelf = TidyShelf(File(app.filesDir, "tidy/ideas.json"))
     val tidy: VaultTidy = vault.tidying(File(app.filesDir, "tidy/undo.json"))

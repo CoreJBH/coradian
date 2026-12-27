@@ -391,6 +391,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
     fun chatShown() = prepareModel()
 
     fun appShown() {
+        workshop.onScreen = true
         leavingJob?.cancel()
         leavingJob = null
     }
@@ -400,6 +401,7 @@ class CoradianViewModel(app: Application) : AndroidViewModel(app) {
      * and goes at once when the phone runs short of memory ([memoryIsShort]).
      */
     fun appHidden() {
+        workshop.onScreen = false
         stopTidy()
         leavingJob?.cancel()
         leavingJob = viewModelScope.launch {

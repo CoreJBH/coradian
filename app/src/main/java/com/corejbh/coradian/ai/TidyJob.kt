@@ -42,7 +42,8 @@ class TidyJob : JobService() {
                 }.run(snapshot.notes, snapshot.folders, snapshot.tags)
                 later = outcome.end == Tidier.End.STOPPED || outcome.end == Tidier.End.WARM
             } finally {
-                if (!wasLoaded) workshop.engine.unload()
+                // Freeing the model would also stop an answer that has just begun with it.
+                if (!wasLoaded && !workshop.onScreen) workshop.engine.unload()
                 jobFinished(params, later)
             }
         }
