@@ -135,6 +135,30 @@ class VaultStore(val root: File) {
         return read(targetPath)
     }
 
+    /**
+     * Puts [content] at [to] in place of the note at [from], and keeps [modifiedAt], so that
+     * a note which was only filed elsewhere does not jump to the top of the list.
+     *
+     * Never writes over another note: it fails when [to] is taken.
+     */
+    fun replace(from: String, to: String, content: String, modifiedAt: Long): Boolean {
+        val source = fileFor(from)?.takeIf { it.isFile } ?: return false
+        val target = fileFor(to) ?: return false
+        if (from != to && target.exists()) return false
+        return try {
+            // The text first: if there is no room for it, the note is as it was.
+            if (readFile(source)?.content != content) writeAtomic(source, content)
+            if (from != to) {
+                target.parentFile?.mkdirs()
+                if (!source.renameTo(target)) return false
+            }
+            target.setLastModified(modifiedAt)
+            true
+        } catch (_: java.io.IOException) {
+            false
+        }
+    }
+
     fun createFolder(path: String): Boolean {
         val clean = normalizedFolder(path) ?: return false
         if (clean.isEmpty()) return false
@@ -357,7 +381,7 @@ fun File.pathTo(root: File): String {
     return self.removePrefix(rootPath).trimStart('/').replace(File.separatorChar, '/')
 }
 
-private fun replaceTitleHeading(content: String, title: String): String {
+internal fun replaceTitleHeading(content: String, title: String): String {
     val lines = content.split('\n').toMutableList()
     var inFence = false
     for (index in lines.indices) {

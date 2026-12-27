@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.corejbh.coradian.ai.Tidy
 import com.corejbh.coradian.ui.components.MessageBanner
 import com.corejbh.coradian.ui.theme.CyberBackground
 import com.corejbh.coradian.ui.theme.Ink
@@ -42,7 +43,7 @@ import kotlinx.coroutines.delay
  * Navigation and the pieces that need an Activity: the document pickers, the
  * share sheet, and the one snackbar the whole app uses.
  *
- * Routes are five strings — home, one note, graph, settings, model shop —
+ * Routes are five strings — home, one note, tidying, settings, model shop —
  * because that is the whole depth of the app. The drawer is not a route: it
  * slides over the home screen and closes when something inside it is chosen.
  */
@@ -55,6 +56,8 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
     var welcomeTyped by rememberSaveable { mutableStateOf(false) }
     var route by rememberSaveable { mutableStateOf("home") }
     var notePath by rememberSaveable { mutableStateOf<String?>(null) }
+    // Where a note goes back to: the suggestions, when it was opened from them.
+    var noteFrom by rememberSaveable { mutableStateOf("home") }
     var drawerOpen by rememberSaveable { mutableStateOf(false) }
 
     // The note a creation just produced, so it opens straight in the editor.
@@ -87,6 +90,7 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
     }
     LifecycleStartEffect(route) {
         if (route == "home") viewModel.chatShown()
+        if (route == "tidy") viewModel.tidyShown()
         onStopOrDispose { }
     }
     DisposableEffect(Unit) {
@@ -129,10 +133,12 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
     val activeNote = NoteOpening.resolve(state.notes, notePath)
 
     BackHandler(enabled = drawerOpen) { drawerOpen = false }
-    BackHandler(enabled = !drawerOpen && route != "home") {
-        route = "home"
+    fun leave() {
+        route = if (route == "note") noteFrom else "home"
+        noteFrom = "home"
         notePath = null
     }
+    BackHandler(enabled = !drawerOpen && route != "home") { leave() }
 
     Box(Modifier.fillMaxSize().background(Ink.Night)) {
         Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
@@ -175,6 +181,7 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                         else shareFile(context, file, "application/zip", strings.exportVault)
                     }
                 },
+                onTidy = { drawerOpen = false; route = "tidy" },
                 onReorderNotes = viewModel::reorderNotes,
                 onReorderFolders = viewModel::reorderFolders
             ) {
@@ -195,6 +202,25 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                         onSetWhisperLanguage = viewModel::setWhisperLanguage
                     )
 
+                    "tidy" -> TidyScreen(
+                        state = state,
+                        onBack = { leave() },
+                        onStart = viewModel::startTidy,
+                        onStop = viewModel::stopTidy,
+                        onPick = viewModel::pickTidy,
+                        onPickAll = viewModel::pickAllTidy,
+                        onApply = viewModel::applyTidy,
+                        onDecline = viewModel::declineTidy,
+                        onUndo = viewModel::undoTidy,
+                        onFromStart = viewModel::tidyFromStart,
+                        onWhileCharging = viewModel::setTidyWhileCharging,
+                        onOpenNote = { path ->
+                            noteFrom = "tidy"
+                            notePath = path
+                            route = "note"
+                        }
+                    )
+
                     "models" -> ModelShopScreen(
                         state = state,
                         onBack = { route = "settings" },
@@ -211,10 +237,7 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                     "note" -> {
                         val note = activeNote
                         if (note == null) {
-                            LaunchedEffect(notePath) {
-                                route = "home"
-                                notePath = null
-                            }
+                            LaunchedEffect(notePath) { leave() }
                         } else {
                             NoteScreen(
                                 note = note,
@@ -222,8 +245,7 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                                 startEditing = editOnOpen == note.path,
                                 onBack = {
                                     editOnOpen = null
-                                    notePath = null
-                                    route = "home"
+                                    leave()
                                 },
                                 onOpenNote = { path ->
                                     notePath = path
@@ -263,7 +285,17 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                             notePath = note.path
                             route = "note"
                         },
-                        onSend = viewModel::send,
+                        // Asked for in the chat, the suggestions open at once: which notes
+                        // to change is picked there, and no model has to work that out.
+                        onSend = { text ->
+                            if (state.documentsAttached == 0 && Tidy.asked(text)) {
+                                route = "tidy"
+                                viewModel.startTidy()
+                            } else {
+                                viewModel.send(text)
+                            }
+                        },
+                        onTidy = { route = "tidy" },
                         onAttach = { attachLauncher.launch(arrayOf("*/*")) },
                         onVoice = { voiceLauncher.launch(arrayOf("audio/*")) },
                         onStop = viewModel::stopAnswering,
@@ -391,10 +423,7 @@ fun CoradianApp(viewModel: CoradianViewModel = viewModel()) {
                     viewModel.deleteFolder(path)
                 } else {
                     viewModel.deleteNote(path) {
-                        if (notePath == path) {
-                            notePath = null
-                            route = "home"
-                        }
+                        if (notePath == path) leave()
                     }
                 }
             }

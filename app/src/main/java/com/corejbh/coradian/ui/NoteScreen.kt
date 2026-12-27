@@ -37,6 +37,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.corejbh.coradian.data.Note
+import com.corejbh.coradian.data.NoteNames
 import com.corejbh.coradian.ui.components.Glyph
 import com.corejbh.coradian.ui.components.GlyphIcon
 import com.corejbh.coradian.ui.theme.Ink
@@ -160,11 +161,14 @@ fun NoteScreen(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 8.dp)
             ) {
+                // The same rule the graph is drawn by, so that a link by path or file name
+                // opens its note instead of offering to write a new one.
+                val names = remember(state.notes) { NoteNames.of(state.notes) }
                 MarkdownBody(
                     content = note.content,
-                    noteExists = { state.notes.any { candidate -> candidate.title.equals(it, true) } },
+                    noteExists = { names.of(it) != null },
                     onWikiClick = { target ->
-                        state.notes.firstOrNull { it.title.equals(target, true) || it.path == target }
+                        names.of(target)?.let { state.notes[it] }
                             ?.let { onOpenNote(it.path) }
                             ?: onCreateLinked(target)
                     },

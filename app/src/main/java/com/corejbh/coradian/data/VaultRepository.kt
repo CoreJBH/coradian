@@ -56,6 +56,9 @@ class VaultRepository(context: Context) : NoteVault {
 
     val vaultDir: File get() = store.root
 
+    /** The tidying of this vault; what it needs to take itself back is kept in [journal]. */
+    fun tidying(journal: File): VaultTidy = VaultTidy(store, journal)
+
     fun snapshot(): VaultSnapshot {
         val notes = store.listNotes()
         val index = LinkIndex.build(notes)

@@ -103,6 +103,7 @@ fun VaultDrawer(
     onToggleAi: () -> Unit,
     onImport: () -> Unit,
     onExport: () -> Unit,
+    onTidy: () -> Unit = {},
     onReorderNotes: (String, List<String>) -> Unit = { _, _ -> },
     onReorderFolders: (String, List<String>) -> Unit = { _, _ -> },
     content: @Composable () -> Unit
@@ -289,6 +290,14 @@ fun VaultDrawer(
                         label = state.modelName ?: strings.noModels,
                         active = state.modelName != null,
                         onClick = onOpenSettings
+                    )
+                }
+
+                Row(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
+                    StatePill(
+                        label = state.tidy.items.size.let { if (it > 0) "${strings.tidy} · $it" else strings.tidy },
+                        active = state.tidy.items.isNotEmpty() || state.tidy.running,
+                        onClick = onTidy
                     )
                 }
 
